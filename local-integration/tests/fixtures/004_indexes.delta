@@ -1,0 +1,22 @@
+terminator=;
+author=integration-test
+
+[changeset:create_orders_status_index]
+
+CREATE INDEX DB2DELTA_TEST.ix_orders_status
+    ON DB2DELTA_TEST.orders (status, placed_at DESC);
+
+[validation:orders_status_index_exists]
+
+SELECT COUNT(*) FROM syscat.indexes
+WHERE indschema = 'DB2DELTA_TEST' AND indname = 'IX_ORDERS_STATUS'
+
+[changeset:create_orders_customer_index]
+
+CREATE INDEX DB2DELTA_TEST.ix_orders_customer
+    ON DB2DELTA_TEST.orders (customer_id, placed_at DESC);
+
+[validation:orders_customer_index_exists]
+
+SELECT COUNT(*) FROM syscat.indexes
+WHERE indschema = 'DB2DELTA_TEST' AND indname = 'IX_ORDERS_CUSTOMER'

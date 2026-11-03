@@ -80,19 +80,19 @@ SELECT COUNT(*) FROM syscat.tables WHERE tabname='USERS';
 
 ### Sections
 
-| Section | Description |
-|---------|-------------|
-| `[changeset:NAME]` | SQL to apply (DDL, DML, etc.) |
+| Section             | Description                                    |
+|---------------------|------------------------------------------------|
+| `[changeset:NAME]`  | SQL to apply (DDL, DML, etc.)                  |
 | `[validation:NAME]` | Read-only SQL that checks the changeset worked |
 
 ### Header keys
 
-| Key | Default | Description |
-|-----|---------|-------------|
-| `terminator` | `;` | Statement separator (use `@` for procedures that contain `;`) |
-| `continue-on-error` | `false` | If `true`, errors do not abort the run |
-| `author` | _(empty)_ | Stored in the changelog |
-| `logging` | `warn` | `debug` \| `warn` \| `error` |
+| Key                 | Default   | Description                                                   |          |         |
+|---------------------|-----------|---------------------------------------------------------------|----------|---------|
+| `terminator`        | `;`       | Statement separator (use `@` for procedures that contain `;`) |          |         |
+| `continue-on-error` | `false`   | If `true`, errors do not abort the run                        |          |         |
+| `author`            | _(empty)_ | Stored in the changelog                                       |          |         |
+| `logging`           | `warn`    | `debug` \                                                     | `warn` \ | `error` |
 
 ### File ordering
 
@@ -163,11 +163,11 @@ SCRIPT=false
 
 ## Exit codes
 
-| Code | Meaning |
-|------|---------|
-| `0` | All changesets applied or already present; all validations passed |
-| `1` | At least one changeset or validation failed |
-| `2` | Usage / argument error |
+| Code | Meaning                                                           |
+|------|-------------------------------------------------------------------|
+| `0`  | All changesets applied or already present; all validations passed |
+| `1`  | At least one changeset or validation failed                       |
+| `2`  | Usage / argument error                                            |
 
 ---
 

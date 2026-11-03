@@ -1,0 +1,16 @@
+terminator=;
+author=integration-test
+
+[changeset:add_orders_customer_fk]
+
+ALTER TABLE DB2DELTA_TEST.orders
+    ADD CONSTRAINT fk_orders_customer
+    FOREIGN KEY (customer_id)
+    REFERENCES DB2DELTA_TEST.customers (id)
+    ON DELETE CASCADE;
+
+[validation:orders_fk_exists]
+
+SELECT COUNT(*) FROM syscat.references
+WHERE tabschema = 'DB2DELTA_TEST' AND tabname = 'ORDERS'
+  AND constname = 'FK_ORDERS_CUSTOMER'

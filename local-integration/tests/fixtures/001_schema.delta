@@ -1,0 +1,10 @@
+terminator=;
+author=integration-test
+
+[changeset:create_test_schema]
+
+CREATE SCHEMA DB2DELTA_TEST;
+
+[validation:test_schema_exists]
+
+SELECT COUNT(*) FROM syscat.schemata WHERE schemaname = 'DB2DELTA_TEST'

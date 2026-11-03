@@ -1,0 +1,15 @@
+terminator=;
+continue-on-error=true
+author=integration-test
+
+# Drops all objects created by the integration test fixtures.
+# Not applied via engine_apply — run directly via conn_exec in the test
+# so it is never recorded in the changelog and can run multiple times.
+
+[changeset:drop_test_schema_objects]
+
+DROP VIEW DB2DELTA_TEST.pending_orders;
+DROP PROCEDURE DB2DELTA_TEST.place_order;
+DROP TABLE DB2DELTA_TEST.orders;
+DROP TABLE DB2DELTA_TEST.customers;
+DROP SCHEMA DB2DELTA_TEST RESTRICT

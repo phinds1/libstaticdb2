@@ -1,0 +1,15 @@
+terminator=;
+author=integration-test
+
+[changeset:create_pending_orders_view]
+
+CREATE VIEW DB2DELTA_TEST.pending_orders AS
+SELECT o.id, o.amount, o.placed_at, c.name AS customer_name, c.email
+FROM DB2DELTA_TEST.orders o
+JOIN DB2DELTA_TEST.customers c ON c.id = o.customer_id
+WHERE o.status = 'PENDING';
+
+[validation:pending_orders_view_exists]
+
+SELECT COUNT(*) FROM syscat.views
+WHERE viewschema = 'DB2DELTA_TEST' AND viewname = 'PENDING_ORDERS'

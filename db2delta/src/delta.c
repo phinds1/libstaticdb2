@@ -87,15 +87,19 @@ int delta_parse_string(const char *text, const char *filename,
                         delta_file_t *out) {
     memset(out, 0, sizeof(*out));
     out->terminator = ';';
-    if (filename)
+    if (filename) {
         strncpy(out->filename, filename, sizeof(out->filename) - 1);
+    }
 
     out->sections = calloc(DELTA_MAX_SECTIONS, sizeof(delta_section_t));
     if (!out->sections) return -1;
 
     /* Work through the text line by line */
     char *buf = strdup_n(text);
-    if (!buf) { free(out->sections); return -1; }
+    if (!buf) { 
+        free(out->sections);
+        return -1; 
+    }
 
     /* Accumulate current section body */
     char body[DELTA_STMT_MAX] = {0};
@@ -112,6 +116,12 @@ int delta_parse_string(const char *text, const char *filename,
 
         /* Skip comment lines */
         if (l[0] == '#') {
+            line = nl ? nl + 1 : NULL;
+            continue;
+        }
+
+        /* Skip standard SQL comment lines (--) */
+        if (l[0] == '-' && l[1] == '-') {
             line = nl ? nl + 1 : NULL;
             continue;
         }

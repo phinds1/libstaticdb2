@@ -3,11 +3,20 @@
  *
  * Current coverage:
  *   I1.  conn_open + conn_server_version + conn_close
- *   I2.  connection helpers end-to-end
- *   I3.  exec mode: SELECT from SYSIBM.SYSDUMMY1
+ *   I2.  conn_exec SELECT 1
+ *   I3.  engine_query SELECT 1
  *   I4.  engine_apply: apply sample.delta (first run)
  *   I5.  engine_apply: re-apply sample.delta (idempotent)
  *   I6.  changelog row present after apply
+ *   I7.  engine_apply: stored proc with @ terminator (first run)
+ *   I8.  engine_apply: stored proc idempotent
+ *   I9.  engine_apply: full schema lifecycle — apply fixtures/ dir (7 changesets)
+ *   I10. engine_apply: schema lifecycle idempotent (all 7 skip)
+ *   I11. changelog: all 7 schema changeset names present
+ *   I12. DB objects exist: tables, index, view, procedure
+ *   I13. changelog: continue-on-error changeset recorded
+ *   I14. teardown: schema and objects dropped cleanly
+ *   I15. changelog: schema changeset rows removed after teardown
  */
 #include <stdio.h>
 #include <string.h>
@@ -32,6 +41,65 @@ static db2delta_args_t build_args(const char *host, int port,
     return a;
 }
 
+/* Drop all objects created by the schema-lifecycle fixtures.
+ * Errors are silently ignored so this is safe to call before or after a run. */
+static void teardown_schema(db2delta_conn_t *c) {
+    conn_exec(c, "DROP VIEW DB2DELTA_TEST.pending_orders");
+    conn_exec(c, "DROP PROCEDURE DB2DELTA_TEST.place_order");
+    conn_exec(c, "DROP TABLE DB2DELTA_TEST.orders");
+    conn_exec(c, "DROP TABLE DB2DELTA_TEST.customers");
+    conn_exec(c, "DROP SCHEMA DB2DELTA_TEST RESTRICT");
+}
+
+/* Remove all DB2DELTA_TEST changeset rows from the changelog. */
+static void teardown_changelog(db2delta_conn_t *c) {
+    static const char *names[] = {
+        "create_test_schema",
+        "create_customers_table", "create_orders_table",
+        "add_orders_customer_fk",
+        "create_orders_status_index", "create_orders_customer_index",
+        "create_pending_orders_view",
+        "create_place_order_proc",
+        "add_notes_column",
+    };
+    char sql[256];
+    for (int i = 0; i < (int)(sizeof(names)/sizeof(names[0])); i++) {
+        snprintf(sql, sizeof(sql),
+                 "DELETE FROM DBDELTA_CHANGELOG WHERE CHANGESET='%s'", names[i]);
+        conn_exec(c, sql);
+    }
+}
+
+/* Count rows in syscat for a given object type — used by I12 checks. */
+static int count_object(db2delta_conn_t *c, const char *syscat_table,
+                        const char *schema_col, const char *name_col,
+                        const char *name) {
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+        "SELECT COUNT(*) FROM syscat.%s WHERE %s='DB2DELTA_TEST' AND %s='%s'",
+        syscat_table, schema_col, name_col, name);
+    SQLHSTMT hstmt = SQL_NULL_HANDLE;
+    SQLRETURN rc = SQLAllocHandle(SQL_HANDLE_STMT, c->hdbc, &hstmt);
+    if (rc != SQL_SUCCESS && rc != SQL_SUCCESS_WITH_INFO) return -1;
+    rc = SQLExecDirect(hstmt, (SQLCHAR *)sql, SQL_NTS);
+    if (rc != SQL_SUCCESS && rc != SQL_SUCCESS_WITH_INFO) {
+        SQLFreeHandle(SQL_HANDLE_STMT, hstmt);
+        return -1;
+    }
+    SQLSMALLINT ncols = 0;
+    SQLNumResultCols(hstmt, &ncols);
+    int count = 0;
+    rc = SQLFetch(hstmt);
+    if (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO) {
+        char buf[32] = {0};
+        SQLLEN ind = 0;
+        SQLGetData(hstmt, 1, SQL_C_CHAR, buf, sizeof(buf), &ind);
+        if (ind != SQL_NULL_DATA) count = atoi(buf);
+    }
+    SQLFreeHandle(SQL_HANDLE_STMT, hstmt);
+    return count;
+}
+
 int main(void) {
     printf("=== db2delta integration tests ===\n");
 
@@ -51,7 +119,7 @@ int main(void) {
 
     db2delta_args_t args = build_args(host, port, db, uid, pwd);
 
-    /* I1: connect + version */
+    /* ── I1: connect + version ─────────────────────────────────────────── */
     printf("\n  I1: conn_open + conn_server_version\n");
     db2delta_conn_t conn;
     int r = conn_open(&conn, &args);
@@ -65,7 +133,7 @@ int main(void) {
         conn_close(&conn);
     }
 
-    /* I2: conn_exec — SELECT 1 */
+    /* ── I2: conn_exec ─────────────────────────────────────────────────── */
     printf("\n  I2: conn_exec SELECT 1\n");
     r = conn_open(&conn, &args);
     CHECK(r == 0);
@@ -75,7 +143,7 @@ int main(void) {
         conn_close(&conn);
     }
 
-    /* I3: engine_query */
+    /* ── I3: engine_query ──────────────────────────────────────────────── */
     printf("\n  I3: engine_query SELECT 1\n");
     {
         r = conn_open(&conn, &args);
@@ -87,7 +155,7 @@ int main(void) {
         }
     }
 
-    /* I4: clean up previous test run's changelog row (ignore errors) */
+    /* ── I4/I5/I6: sample.delta ────────────────────────────────────────── */
     r = conn_open(&conn, &args);
     if (r == 0) {
         conn_exec(&conn, "DELETE FROM DBDELTA_CHANGELOG WHERE CHANGESET='create_users_table'");
@@ -95,7 +163,6 @@ int main(void) {
         conn_close(&conn);
     }
 
-    /* I5: engine_apply — first run of test fixture */
     printf("\n  I4: engine_apply sample.delta (first run)\n");
     {
         args.sql_file_count = 1;
@@ -114,7 +181,6 @@ int main(void) {
         }
     }
 
-    /* I6: engine_apply — idempotent second run */
     printf("\n  I5: engine_apply sample.delta (idempotent)\n");
     {
         engine_result_t result;
@@ -130,7 +196,6 @@ int main(void) {
         }
     }
 
-    /* I6: verify changelog row exists */
     printf("\n  I6: changelog row present\n");
     r = conn_open(&conn, &args);
     CHECK(r == 0);
@@ -142,10 +207,9 @@ int main(void) {
         conn_close(&conn);
     }
 
-    /* I7: engine_apply — @ terminated stored procedure */
+    /* ── I7/I8: @ terminated stored procedure ──────────────────────────── */
     printf("\n  I7: engine_apply create_greeting_proc.delta (@ terminator)\n");
     {
-        /* clean up any leftover from a previous run */
         r = conn_open(&conn, &args);
         if (r == 0) {
             conn_exec(&conn, "DELETE FROM DBDELTA_CHANGELOG WHERE CHANGESET='create_greeting_proc'");
@@ -169,7 +233,6 @@ int main(void) {
         }
     }
 
-    /* I8: idempotent re-apply of the stored procedure */
     printf("\n  I8: engine_apply create_greeting_proc.delta (idempotent)\n");
     {
         args.sql_file_count = 1;
@@ -188,7 +251,146 @@ int main(void) {
         }
     }
 
-    /* cleanup */
+    /* ── I9: schema lifecycle — pre-teardown ───────────────────────────── */
+    printf("\n  I9: engine_apply schema lifecycle fixtures/ (first run)\n");
+    {
+        r = conn_open(&conn, &args);
+        if (r == 0) {
+            teardown_changelog(&conn);
+            teardown_schema(&conn);
+            conn_close(&conn);
+        }
+
+        /* Point args at the local-integration fixtures directory.
+         * sniprun cd's to db2delta/test/ so use a relative path from there. */
+        args.sql_file_count = 1;
+        args.sql_files[0] = "../../local-integration/tests/fixtures";
+        args.mode = MODE_APPLY;
+        engine_result_t result;
+        memset(&result, 0, sizeof(result));
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            int ar = engine_apply(&conn, &args, &result);
+            CHECK(ar == 0);
+            /* 001: 1 changeset, 002: 2, 003: 1, 004: 2, 005: 1, 006: 1, 007: 1 = 9 */
+            CHECK(result.applied == 9);
+            CHECK(result.failed  == 0);
+            conn_close(&conn);
+        }
+    }
+
+    /* ── I10: idempotent re-apply ───────────────────────────────────────── */
+    printf("\n  I10: engine_apply schema lifecycle fixtures/ (idempotent)\n");
+    {
+        engine_result_t result;
+        memset(&result, 0, sizeof(result));
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            int ar = engine_apply(&conn, &args, &result);
+            CHECK(ar == 0);
+            CHECK(result.skipped == 9);
+            CHECK(result.applied == 0);
+            CHECK(result.failed  == 0);
+            conn_close(&conn);
+        }
+    }
+
+    /* ── I11: changelog rows present for all schema changesets ─────────── */
+    printf("\n  I11: changelog — all schema changeset names present\n");
+    {
+        static const char *names[] = {
+            "create_test_schema",
+            "create_customers_table", "create_orders_table",
+            "add_orders_customer_fk",
+            "create_orders_status_index", "create_orders_customer_index",
+            "create_pending_orders_view",
+            "create_place_order_proc",
+            "add_notes_column",
+        };
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            for (int i = 0; i < (int)(sizeof(names)/sizeof(names[0])); i++) {
+                int present = 0;
+                changelog_has(&conn, names[i], &present);
+                CHECK(present == 1);
+            }
+            conn_close(&conn);
+        }
+    }
+
+    /* ── I12: DB objects actually exist ────────────────────────────────── */
+    printf("\n  I12: DB objects exist in DB2DELTA_TEST schema\n");
+    {
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            CHECK(count_object(&conn, "tables",   "tabschema",     "tabname",     "CUSTOMERS")      == 1);
+            CHECK(count_object(&conn, "tables",   "tabschema",     "tabname",     "ORDERS")         == 1);
+            CHECK(count_object(&conn, "references","tabschema",    "constname",   "FK_ORDERS_CUSTOMER") == 1);
+            CHECK(count_object(&conn, "indexes",  "indschema",     "indname",     "IX_ORDERS_STATUS")   == 1);
+            CHECK(count_object(&conn, "indexes",  "indschema",     "indname",     "IX_ORDERS_CUSTOMER") == 1);
+            CHECK(count_object(&conn, "views",    "viewschema",    "viewname",    "PENDING_ORDERS")  == 1);
+            CHECK(count_object(&conn, "routines", "routineschema", "routinename", "PLACE_ORDER")     == 1);
+            CHECK(count_object(&conn, "columns",  "tabschema",     "colname",     "NOTES")           == 1);
+            conn_close(&conn);
+        }
+    }
+
+    /* ── I13: continue-on-error changeset was recorded ─────────────────── */
+    printf("\n  I13: changelog — continue-on-error changeset recorded\n");
+    {
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            int present = 0;
+            changelog_has(&conn, "add_notes_column", &present);
+            CHECK(present == 1);
+            conn_close(&conn);
+        }
+    }
+
+    /* ── I14: teardown — drop schema and all objects ────────────────────── */
+    printf("\n  I14: teardown — drop DB2DELTA_TEST schema\n");
+    {
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            teardown_schema(&conn);
+            /* Verify schema is gone */
+            CHECK(count_object(&conn, "tables", "tabschema", "tabname", "CUSTOMERS") == 0);
+            teardown_changelog(&conn);
+            conn_close(&conn);
+        }
+    }
+
+    /* ── I15: changelog rows removed ───────────────────────────────────── */
+    printf("\n  I15: changelog — schema rows absent after teardown\n");
+    {
+        static const char *names[] = {
+            "create_test_schema",
+            "create_customers_table", "create_orders_table",
+            "add_orders_customer_fk",
+            "create_orders_status_index", "create_orders_customer_index",
+            "create_pending_orders_view",
+            "create_place_order_proc",
+            "add_notes_column",
+        };
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            for (int i = 0; i < (int)(sizeof(names)/sizeof(names[0])); i++) {
+                int present = 1;
+                changelog_has(&conn, names[i], &present);
+                CHECK(present == 0);
+            }
+            conn_close(&conn);
+        }
+    }
+
+    /* ── global cleanup (sample.delta / greeting proc) ──────────────────── */
     r = conn_open(&conn, &args);
     if (r == 0) {
         conn_exec(&conn, "DELETE FROM DBDELTA_CHANGELOG WHERE CHANGESET='create_users_table'");
@@ -197,6 +399,7 @@ int main(void) {
         conn_exec(&conn, "DROP PROCEDURE greeting");
         conn_close(&conn);
     }
+
     print_results("d_integration");
     return 0;
 }

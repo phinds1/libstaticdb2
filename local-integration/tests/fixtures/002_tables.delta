@@ -1,0 +1,34 @@
+terminator=;
+author=integration-test
+
+[changeset:create_customers_table]
+
+CREATE TABLE DB2DELTA_TEST.customers (
+    id         INTEGER     NOT NULL GENERATED ALWAYS AS IDENTITY,
+    email      VARCHAR(255) NOT NULL,
+    name       VARCHAR(128) NOT NULL,
+    created_at TIMESTAMP    NOT NULL WITH DEFAULT CURRENT TIMESTAMP,
+    CONSTRAINT pk_customers PRIMARY KEY (id),
+    CONSTRAINT uq_customers_email UNIQUE (email)
+);
+
+[validation:customers_table_exists]
+
+SELECT COUNT(*) FROM syscat.tables
+WHERE tabschema = 'DB2DELTA_TEST' AND tabname = 'CUSTOMERS'
+
+[changeset:create_orders_table]
+
+CREATE TABLE DB2DELTA_TEST.orders (
+    id          INTEGER      NOT NULL GENERATED ALWAYS AS IDENTITY,
+    customer_id INTEGER      NOT NULL,
+    amount      DECIMAL(12,2) NOT NULL,
+    status      CHAR(16)     NOT NULL WITH DEFAULT 'PENDING',
+    placed_at   TIMESTAMP    NOT NULL WITH DEFAULT CURRENT TIMESTAMP,
+    CONSTRAINT pk_orders PRIMARY KEY (id)
+);
+
+[validation:orders_table_exists]
+
+SELECT COUNT(*) FROM syscat.tables
+WHERE tabschema = 'DB2DELTA_TEST' AND tabname = 'ORDERS'

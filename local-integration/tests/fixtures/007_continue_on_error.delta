@@ -1,0 +1,19 @@
+terminator=;
+continue-on-error=true
+author=integration-test
+
+# This changeset intentionally includes a statement that will fail
+# (adding a column that already exists) followed by a statement that
+# should succeed.  With continue-on-error=true both changesets are
+# processed and the second one is recorded in the changelog.
+
+[changeset:add_notes_column]
+
+ALTER TABLE DB2DELTA_TEST.customers
+    ADD COLUMN notes VARCHAR(512);
+
+[validation:notes_column_exists]
+
+SELECT COUNT(*) FROM syscat.columns
+WHERE tabschema = 'DB2DELTA_TEST' AND tabname = 'CUSTOMERS'
+  AND colname = 'NOTES'

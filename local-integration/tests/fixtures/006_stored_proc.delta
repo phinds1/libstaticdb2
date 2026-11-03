@@ -1,0 +1,31 @@
+terminator=@
+author=integration-test
+
+[changeset:create_place_order_proc]
+
+CREATE OR REPLACE PROCEDURE DB2DELTA_TEST.place_order(
+    IN  p_email  VARCHAR(255),
+    IN  p_amount DECIMAL(12,2),
+    OUT p_order_id INTEGER
+)
+LANGUAGE SQL
+BEGIN
+    DECLARE v_customer_id INTEGER;
+
+    SELECT id INTO v_customer_id
+    FROM DB2DELTA_TEST.customers
+    WHERE email = p_email
+    FETCH FIRST 1 ROW ONLY;
+
+    INSERT INTO DB2DELTA_TEST.orders (customer_id, amount)
+    VALUES (v_customer_id, p_amount);
+
+    SET p_order_id = IDENTITY_VAL_LOCAL();
+END@
+
+[validation:place_order_proc_exists]
+
+SELECT COUNT(*) FROM syscat.routines
+WHERE routineschema = 'DB2DELTA_TEST'
+  AND routinename = 'PLACE_ORDER'
+  AND routinetype = 'P'@

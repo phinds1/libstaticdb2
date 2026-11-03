@@ -14,8 +14,7 @@ int scan_dir(const char *dir, char ***out_paths, int *out_count);
  * Each path is included directly if it is a file, or scanned if a directory.
  * The final list is ASCII-betically sorted across the combined result.
  * Returns 0 on success. */
-int scan_resolve(char **input_paths, int input_count,
-                 char ***out_paths, int *out_count);
+int scan_resolve(char **input_paths, int input_count, char ***out_paths, int *out_count);
 
 /* Free the path list returned by scan_dir / scan_resolve. */
 void scan_free(char **paths, int count);

@@ -89,6 +89,28 @@ static void test_comment_skip(void) {
     delta_free(&f);
 }
 
+static void test_sql_comment_skip(void) {
+    printf("  T4b: SQL comment lines (--) are skipped\n");
+    const char *text =
+        "-- header comment\n"
+        "author=Dana\n"
+        "[changeset:do_thing]\n"
+        "-- leading comment; with terminator\n"
+        "SELECT 1 FROM sysibm.sysdummy1;\n"
+        "   -- indented comment\n"
+        "SELECT 2 FROM sysibm.sysdummy1;\n"
+        "--\n";
+
+    delta_file_t f;
+    CHECK_EQ(delta_parse_string(text, "inline", &f), 0);
+    CHECK_STR(f.author, "Dana");
+    CHECK_EQ(f.section_count, 1);
+    CHECK_EQ(f.sections[0].stmt_count, 2);
+    CHECK(strstr(f.sections[0].stmts[0], "--") == NULL);
+    CHECK(strstr(f.sections[0].stmts[1], "--") == NULL);
+    delta_free(&f);
+}
+
 static void test_trailing_empty(void) {
     printf("  T5: Trailing empty statement (trailing ;) is dropped\n");
     const char *text =
@@ -138,6 +160,7 @@ int main(void) {
     test_at_terminator();
     test_multi_stmt();
     test_comment_skip();
+    test_sql_comment_skip();
     test_trailing_empty();
     test_at_terminator_fixture();
     print_results("d4_delta");
