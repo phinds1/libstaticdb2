@@ -158,6 +158,37 @@ static void test_subcommand_edge_cases(void) {
     CHECK_EQ(a.mode, MODE_USAGE);
 }
 
+static void test_exec_script_mode(void) {
+    printf("  T18: exec-script -d h/DB -u u qa.sql → MODE_EXEC_SCRIPT\n");
+    db2delta_args_t a; memset(&a, 0, sizeof(a));
+    char *argv[] = {"db2delta", "exec-script", "-d", "h/DB", "-u", "u",
+                    "qa/runstats.sql", NULL};
+    CHECK_EQ(args_parse(7, argv, &a), 0);
+    CHECK_EQ(a.mode, MODE_EXEC_SCRIPT);
+    CHECK_STR(a.exec_script_file, "qa/runstats.sql");
+
+    printf("  T19: exec-script missing file → error\n");
+    memset(&a, 0, sizeof(a));
+    char *argv2[] = {"db2delta", "exec-script", "-d", "h/DB", "-u", "u", NULL};
+    CHECK_EQ(args_parse(6, argv2, &a), -1);
+    CHECK_EQ(a.mode, MODE_USAGE);
+
+    printf("  T20: exec-script missing -d → error\n");
+    memset(&a, 0, sizeof(a));
+    char *argv3[] = {"db2delta", "exec-script", "-u", "u", "qa.sql", NULL};
+    CHECK(args_parse(5, argv3, &a) != 0 || a.mode == MODE_USAGE);
+
+    printf("  T21: exec-script with -x -c flags\n");
+    memset(&a, 0, sizeof(a));
+    char *argv4[] = {"db2delta", "exec-script", "-d", "h/DB", "-u", "u",
+                     "-x", "-c", "qa.sql", NULL};
+    CHECK_EQ(args_parse(9, argv4, &a), 0);
+    CHECK_EQ(a.mode, MODE_EXEC_SCRIPT);
+    CHECK_EQ(a.script_mode, 1);
+    CHECK_EQ(a.continue_on_error, 1);
+    CHECK_STR(a.exec_script_file, "qa.sql");
+}
+
 int main(void) {
     printf("=== Phase 1 — db2delta arg parsing tests ===\n\n");
 
@@ -170,6 +201,7 @@ int main(void) {
     test_missing_user();
     test_password();
     test_subcommand_edge_cases();
+    test_exec_script_mode();
     print_results("d1_args");
     return 0;
 }

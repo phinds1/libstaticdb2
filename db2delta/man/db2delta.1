@@ -25,6 +25,15 @@ db2delta \- 🚧 zero-dependency DB2 schema migration tool
 .I SQL
 .PP
 .B db2delta
+.B exec\-script
+.B \-d
+.I host[:port]/db
+.B \-u
+.I user
+.RI [ options ]
+.IR file.sql | file.delta
+.PP
+.B db2delta
 .B version
 .SH DESCRIPTION
 .B db2delta
@@ -46,6 +55,34 @@ Skips changesets whose SHA-256 hash is already recorded in the changelog table.
 .B exec
 Connect to DB2, execute a single SQL statement, and print the results to
 standard output.
+.TP
+.B exec\-script
+Connect to DB2 and execute every statement in a
+.RI ; -separated
+SQL script file (see
+.BR "SQL SCRIPT FORMAT" ).
+Blank lines and comment lines starting with
+.B #
+or
+.B \-\-
+are ignored.
+If the file has a
+.B .delta
+extension it is parsed as a delta file instead (see
+.BR "DELTA FILE FORMAT" ):
+the header applies — including
+.B terminator=@
+for stored procedures — every changeset section's SQL is executed in order,
+and validation sections are skipped.
+No changelog table is created, read, or written either way: the script can be
+run any number of times and nothing is recorded.
+This makes it suitable for repeatable administrative and QA scripts such as
+purges, REORGs, RUNSTATS (issued via
+.BR SYSPROC.ADMIN_CMD )
+and reloading stored procedures.
+Result sets are not printed; use
+.B exec
+for interactive queries.
 .TP
 .B version
 Print the db2delta version string and exit.
@@ -91,6 +128,10 @@ By default
 .B db2delta
 stops and rolls back the current changeset on the first error.
 With this flag it logs the failure and continues with the next changeset.
+With
+.B exec\-script
+the same flag makes the run continue with the next statement after a failure
+instead of aborting at the first one.
 .TP
 .BR \-x ", " \-\-script
 Script mode.
@@ -107,11 +148,18 @@ It may contain one or more SQL statements separated by semicolons
 To include stored procedures or other DDL that itself contains semicolons,
 set the terminator to
 .B @
-in the file header:
+in the file header — either as a plain key or as a SQL comment:
 .PP
 .nf
 .RS
--- terminator=@
+terminator=@
+\-\- or equivalently: \-\- terminator=@
+.RE
+.fi
+.PP
+.nf
+.RS
+[changeset:create_greeting]
 CREATE PROCEDURE greet(IN name VARCHAR(64))
 BEGIN
   DECLARE msg VARCHAR(128);
@@ -124,6 +172,50 @@ Each delta file is identified by its SHA-256 hash.
 Once applied, the hash is recorded in the changelog table
 .RB ( DB2DELTA_CHANGELOG )
 and the changeset will not be re-applied on subsequent runs.
+.SH "SQL SCRIPT FORMAT"
+A script for
+.B exec\-script
+is a plain text file, by convention with a
+.B .sql
+extension.
+Statements are separated by semicolons
+.RB ( ; ).
+The final statement may omit the trailing semicolon.
+.PP
+Blank lines and lines whose first non-blank characters are
+.B #
+or
+.B \-\-
+are comments and are ignored — a semicolon inside a comment line does not
+split statements.
+Statement text is trimmed and empty statements are dropped.
+.PP
+Unlike delta files, scripts carry no changeset headers and no state is kept:
+.B exec\-script
+does not create, read, or write the changelog table, so the same script can be
+run any number of times.
+.PP
+If the file has a
+.B .delta
+extension it is parsed as a delta file instead: the header applies — including
+.B terminator=@
+for stored procedures with internal semicolons — every changeset section's
+SQL is executed in order, and validation sections are skipped (they are checks
+for
+.B apply
+runs; exec-script prints no result sets). Nothing is recorded either way.
+.PP
+.nf
+.RS
+# qa/maintenance.sql — safe to run repeatedly
+-- purge old rows
+DELETE FROM myapp.audit_log
+WHERE created_at < CURRENT TIMESTAMP - 30 DAYS;
+
+CALL SYSPROC.ADMIN_CMD('REORG TABLE myapp.audit_log');
+CALL SYSPROC.ADMIN_CMD('RUNSTATS ON TABLE myapp.audit_log');
+.RE
+.fi
 .SH PASSWORD PROMPT
 If no password is available from
 .B \-p
@@ -184,7 +276,8 @@ Equivalent to
 Success.
 .TP
 .B 1
-One or more changesets failed (or the SQL statement returned an error).
+One or more changesets failed (or the SQL statement or script statement
+returned an error).
 .TP
 .B 2
 Invalid arguments or connection error.
@@ -219,6 +312,14 @@ Execute an ad-hoc SQL statement:
 .RS
 db2delta exec \-d myhost/MYDB \-u db2inst1 \e
     "SELECT TABNAME FROM SYSCAT.TABLES WHERE TABSCHEMA='DB2INST1'"
+.RE
+.fi
+.PP
+Run a repeatable QA/admin script (purges, RUNSTATS, REORGs):
+.PP
+.nf
+.RS
+db2delta exec\-script \-d myhost/MYDB \-u db2inst1 qa/maintenance.sql
 .RE
 .fi
 .PP

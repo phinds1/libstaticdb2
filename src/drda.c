@@ -711,7 +711,11 @@ int drda_exec_immediate(drda_conn_t *conn, const char *sql, int32_t *row_count) 
                 conn->diag_sqlcode = ca.sqlcode;
                 if (row_count)
                     *row_count = ca.has_caxgrp ? ca.sqlerrd[2] : 0;
-                if (ca.has_sqlca && ca.sqlcode != 0) {
+                /* Only negative SQLCODEs are errors.  Positive SQLCODEs are
+                 * warnings (e.g. +100 "no data found" from a DELETE/UPDATE
+                 * that affected 0 rows) — the statement completed, so fall
+                 * through to the commit path like a plain success. */
+                if (ca.has_sqlca && ca.sqlcode < 0) {
                     snprintf(conn->diag_msg, sizeof conn->diag_msg,
                              "SQLCARD: SQLCODE=%d SQLSTATE=%s",
                              ca.sqlcode, ca.sqlstate);
@@ -1061,13 +1065,7 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
             } else if (parse_cols && hdr.cp == CP_QRYDSC) {
                 r = fdoca_parse_qrydsc(rb, hdr.len - 4, &stmt->cols);
                 if (r) return r;
-                /* DB2 LUW always sends a null indicator byte for every column
-                 * in QRYDTA, even for columns declared NOT NULL.  Force all
-                 * column descriptors to nullable so that the row-walk functions
-                 * (compute_row_wire_size, fdoca_decode_col) consume those bytes
-                 * correctly. */
-                { int _i; for (_i = 0; _i < stmt->cols.ncols; _i++)
-                    stmt->cols.cols[_i].nullable = 1; }
+                /* Nullability comes from SQLDARD SQLTYPE bit 0 (applied below). */
             } else if (parse_cols && hdr.cp == CP_SQLDARD && stmt) {
                 /* SQLDARD contains column names (returned when TYPSQLDA sent
                  * in OPNQRY).  Format: null_indicator(1) + SQLDABC(4) +
@@ -1085,7 +1083,11 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
                     if (ncols > FDOCA_MAX_COLS) ncols = FDOCA_MAX_COLS;
                     for (int _ci = 0; _ci < ncols; _ci++) {
                         if (buf_remaining(rb) < 12) break;
-                        rb->pos += 12; /* skip SQLTYPE+SQLLEN+SQLRES */
+                        uint16_t sqltype = 0;
+                        buf_get_u16(rb, &sqltype);
+                        rb->pos += 10; /* skip SQLLEN(2)+SQLRES(8) */
+                        if (_ci < stmt->cols.ncols)
+                            stmt->cols.cols[_ci].nullable = sqltype & 1u;
                         if (buf_remaining(rb) < 2) break;
                         uint16_t nlen = 0;
                         buf_get_u16(rb, &nlen);
@@ -1451,8 +1453,9 @@ int drda_fetch(sdb2_stmt_t *stmt, const uint8_t **out_row, size_t *out_row_len) 
                 }
             } /* end inline SQLCA handling */
 
-            /* Column data follows directly after the SQLCAGRP indicator.
-             * DB2 LUW QRYDTA rows have no separate "DA" indicator byte. */
+            /* One row-group null indicator byte follows the SQLCAGRP
+             * indicator; per-column indicators only for nullable columns. */
+            skip += 1;
             const uint8_t *col_start = p + skip;
             size_t         col_avail = remaining - skip;
             size_t         row_bytes = compute_row_wire_size(&stmt->cols,

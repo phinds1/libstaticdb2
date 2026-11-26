@@ -50,13 +50,14 @@ void args_usage(const char *prog) {
         "Subcommands:\n"
         "  version  -d <dsn> -u <user>    Show latest applied delta from the database\n"
         "  exec     -d <dsn> -u <user> <SQL>         Execute SQL and print results\n"
+        "  exec-script -d <dsn> -u <user> <script>    Run a SQL/.delta script (no changelog)\n"
         "  apply    -d <dsn> -u <user> <file|dir>...  Apply delta files\n"
         "  help                           Show this help\n"
         "\n"
         "Flags:\n"
         "  -v                             Print db2delta tool version and exit\n"
         "\n"
-        "Options (version, exec, apply):\n"
+        "Options (version, exec, exec-script, apply):\n"
         "  -d, --database <host[:port]/db>  DB2 connection string (port defaults to 50000)\n"
         "  -u, --user <user>              DB2 username\n"
         "  -p, --password <password>      DB2 password (or set in database.env)\n"
@@ -70,6 +71,8 @@ void args_usage(const char *prog) {
         "  db2delta -v\n"
         "  db2delta version -d myhost/MYDB -u db2inst1\n"
         "  db2delta exec -d myhost/MYDB -u db2inst1 \"SELECT 1 FROM SYSIBM.SYSDUMMY1\"\n"
+        "  db2delta exec-script -d myhost/MYDB -u db2inst1 qa/runstats.sql\n"
+        "  db2delta exec-script -d myhost/MYDB -u db2inst1 procs/greeting.delta\n"
         "  db2delta apply -d myhost/MYDB -u db2inst1 changes/001_add_users.delta\n"
         "  db2delta apply -d myhost/MYDB -u db2inst1 -c migrations/\n",
         prog ? prog : "db2delta");
@@ -114,6 +117,7 @@ int args_parse(int argc, char **argv, db2delta_args_t *out) {
             subcmd_found = 1;
             if      (strcmp(a, "version") == 0) out->mode = MODE_DB_VERSION;
             else if (strcmp(a, "exec")    == 0) out->mode = MODE_EXEC;
+            else if (strcmp(a, "exec-script") == 0) out->mode = MODE_EXEC_SCRIPT;
             else if (strcmp(a, "apply")   == 0) out->mode = MODE_APPLY;
             else if (strcmp(a, "help")    == 0) { /* leave MODE_USAGE */ }
             else {
@@ -126,6 +130,10 @@ int args_parse(int argc, char **argv, db2delta_args_t *out) {
             if (out->mode == MODE_EXEC) {
                 strncpy(out->query, a, sizeof(out->query) - 1);
                 out->query[sizeof(out->query) - 1] = '\0';
+            } else if (out->mode == MODE_EXEC_SCRIPT) {
+                strncpy(out->exec_script_file, a,
+                        sizeof(out->exec_script_file) - 1);
+                out->exec_script_file[sizeof(out->exec_script_file) - 1] = '\0';
             } else if (out->mode == MODE_APPLY) {
                 if (out->sql_file_count < DB2DELTA_MAX_FILES)
                     out->sql_files[out->sql_file_count++] = argv[i];
@@ -150,6 +158,12 @@ int args_parse(int argc, char **argv, db2delta_args_t *out) {
 
     if (out->mode == MODE_EXEC && !out->query[0]) {
         fprintf(stderr, "error: exec requires a SQL string argument\n");
+        out->mode = MODE_USAGE;
+        return -1;
+    }
+
+    if (out->mode == MODE_EXEC_SCRIPT && !out->exec_script_file[0]) {
+        fprintf(stderr, "error: exec-script requires a SQL file argument\n");
         out->mode = MODE_USAGE;
         return -1;
     }

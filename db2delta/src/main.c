@@ -64,6 +64,7 @@ int main(int argc, char **argv) {
 
     case MODE_DB_VERSION:
     case MODE_EXEC:
+    case MODE_EXEC_SCRIPT:
     case MODE_APPLY: {
         /* Prompt for password interactively if not supplied */
         if (!args.password[0]) {
@@ -98,6 +99,12 @@ int main(int argc, char **argv) {
             }
         } else if (args.mode == MODE_EXEC) {
             r2 = engine_query(&conn, args.query, args.script_mode);
+        } else if (args.mode == MODE_EXEC_SCRIPT) {
+            engine_result_t res;
+            r2 = engine_exec_script(&conn, &args, &res);
+            if (!args.script_mode)
+                printf("\nexecuted=%d failed=%d\n", res.applied, res.failed);
+            if (res.failed > 0) r2 = 1;
         } else {
             engine_result_t res;
             r2 = engine_apply(&conn, &args, &res);

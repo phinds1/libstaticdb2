@@ -21,6 +21,21 @@ static char *strdup_n(const char *s) {
     return p;
 }
 
+/* ── header keys ─────────────────────────────────────────────────────────── */
+
+/* Apply a header key=value pair. Unknown keys are ignored. */
+static void apply_header_key(const char *key, const char *val,
+                             delta_file_t *out) {
+    if (strcmp(key, "terminator") == 0 && *val)
+        out->terminator = val[0];
+    else if (strcmp(key, "continue-on-error") == 0)
+        out->continue_on_error = (strcmp(val, "true") == 0) ? 1 : 0;
+    else if (strcmp(key, "author") == 0)
+        strncpy(out->author, val, DELTA_NAME_MAX - 1);
+    else if (strcmp(key, "logging") == 0)
+        strncpy(out->logging, val, sizeof(out->logging) - 1);
+}
+
 /* ── section init / free ─────────────────────────────────────────────────── */
 
 static void section_free(delta_section_t *s) {
@@ -120,8 +135,21 @@ int delta_parse_string(const char *text, const char *filename,
             continue;
         }
 
-        /* Skip standard SQL comment lines (--) */
+        /* Skip standard SQL comment lines (--).
+         * In the header region a "-- key=value" line is accepted as a
+         * directive alias of the plain key=value form (e.g. "-- terminator=@"),
+         * so stored-procedure delta files can carry header settings as SQL
+         * comments.  Inside sections -- lines stay comments. */
         if (l[0] == '-' && l[1] == '-') {
+            if (!in_section) {
+                char *eq = strchr(l + 2, '=');
+                if (eq) {
+                    *eq = '\0';
+                    const char *key = trim(l + 2);
+                    const char *val = trim(eq + 1);
+                    apply_header_key(key, val, out);
+                }
+            }
             line = nl ? nl + 1 : NULL;
             continue;
         }
@@ -169,17 +197,7 @@ int delta_parse_string(const char *text, const char *filename,
             char *eq = strchr(l, '=');
             if (eq) {
                 *eq = '\0';
-                const char *key = trim(l);
-                const char *val = trim(eq + 1);
-                if (strcmp(key, "terminator") == 0 && *val)
-                    out->terminator = val[0];
-                else if (strcmp(key, "continue-on-error") == 0)
-                    out->continue_on_error = (strcmp(val, "true") == 0) ? 1 : 0;
-                else if (strcmp(key, "author") == 0)
-                    strncpy(out->author, val, DELTA_NAME_MAX - 1);
-                else if (strcmp(key, "logging") == 0)
-                    strncpy(out->logging, val, sizeof(out->logging) - 1);
-                /* Unknown keys: ignored */
+                apply_header_key(trim(l), trim(eq + 1), out);
             }
         }
 

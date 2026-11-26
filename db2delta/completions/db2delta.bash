@@ -12,7 +12,7 @@ _db2delta() {
         cword=$COMP_CWORD
     }
 
-    local subcommands="version exec apply help"
+    local subcommands="version exec exec-script apply help"
     local conn_opts="-d --database -u --user -p --password"
 
     # Flags that consume the next word (so we skip their value in subcommand detection)
@@ -71,6 +71,18 @@ _db2delta() {
                 COMPREPLY=($(compgen -W "$conn_opts -x --script" -- "$cur"))
             fi
             # SQL string is free-form — no file completion
+            ;;
+
+        exec-script)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=($(compgen -W "$conn_opts -c --continue-on-error -x --script" -- "$cur"))
+            else
+                # Complete .sql and .delta files, plus directories
+                local IFS=$'\n'
+                COMPREPLY=($(compgen -f -X '!*.sql' -- "$cur"))
+                COMPREPLY+=($(compgen -f -X '!*.delta' -- "$cur"))
+                COMPREPLY+=($(compgen -d -- "$cur"))
+            fi
             ;;
 
         apply)

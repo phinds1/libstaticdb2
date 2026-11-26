@@ -291,6 +291,13 @@ static void test_live_exec_immediate(void) {
     CHECK(rc == SDB2_OK);
     CHECK(rows == 1);
 
+    /* DELETE matching 0 rows → SQLCODE +100 (warning) → success, 0 rows */
+    rows = -1;
+    rc = drda_exec_immediate(conn,
+        "DELETE FROM libsdb2_p8test WHERE id = 42", &rows);
+    CHECK(rc == SDB2_OK);
+    CHECK(rows == 0);
+
     drda_exec_immediate(conn, "DROP TABLE libsdb2_p8test", NULL);
 
     /* Bad SQL → should return SDB2_ERR_SQL with negative sqlcode */

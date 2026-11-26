@@ -32,6 +32,19 @@ int engine_apply(db2delta_conn_t *c, const db2delta_args_t *args,
  * Used for the exec subcommand. */
 int engine_query(db2delta_conn_t *c, const char *sql, int script_mode);
 
+/* Execute every statement from a ';'-separated SQL script file
+ * (exec-script subcommand).  Files with a .delta extension are parsed as
+ * delta files: the header applies — including terminator=@ for stored
+ * procedures — and every changeset section's SQL is executed in order while
+ * validation sections are skipped.  No changelog interaction — the script
+ * can be run any number of times and nothing is recorded.  Intended for
+ * repeatable admin/QA scripts (purges, REORGs, RUNSTATS, procedure reloads).
+ * result->applied counts statements executed successfully,
+ * result->failed counts failures.
+ * Returns -1 on script parse error or if any statement failed, 0 otherwise. */
+int engine_exec_script(db2delta_conn_t *c, const db2delta_args_t *args,
+                       engine_result_t *result);
+
 /* Evaluate a validation section.
  * *out_pass is set to 1 if the validation passes, 0 if it fails.
  * Returns 0 on success (query ran), non-zero on execution error. */

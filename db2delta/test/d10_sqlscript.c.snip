@@ -1,0 +1,180 @@
+/* d10 — SQL script parser tests (exec-script subcommand, no DB needed) */
+#include <stdio.h>
+#include <string.h>
+#include "../src/sqlscript.h"
+#include "asserts.h"
+
+static void test_basic_split(void) {
+    printf("  T1: ';'-separated statements, trailing ';' dropped\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_string(
+        "RUNSTATS ON TABLE a.t1;\n"
+        "RUNSTATS ON TABLE a.t2;\n", &s), 0);
+    CHECK_EQ(s.count, 2);
+    CHECK_STR(s.stmts[0], "RUNSTATS ON TABLE a.t1");
+    CHECK_STR(s.stmts[1], "RUNSTATS ON TABLE a.t2");
+    sqlscript_free(&s);
+}
+
+static void test_no_trailing_semicolon(void) {
+    printf("  T2: last statement without trailing ';' is captured\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_string(
+        "DELETE FROM t WHERE id = 1;\n"
+        "VALUES 2\n", &s), 0);
+    CHECK_EQ(s.count, 2);
+    CHECK_STR(s.stmts[0], "DELETE FROM t WHERE id = 1");
+    CHECK_STR(s.stmts[1], "VALUES 2");
+    sqlscript_free(&s);
+}
+
+static void test_hash_comments(void) {
+    printf("  T3: '#' comment lines are ignored\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_string(
+        "# purge script\n"
+        "DELETE FROM t;\n"
+        "  # indented comment\n"
+        "VALUES 1;\n", &s), 0);
+    CHECK_EQ(s.count, 2);
+    CHECK_STR(s.stmts[0], "DELETE FROM t");
+    CHECK_STR(s.stmts[1], "VALUES 1");
+    sqlscript_free(&s);
+}
+
+static void test_sql_comments(void) {
+    printf("  T4: '--' comment lines ignored, ';' inside comments not split\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_string(
+        "-- QA maintenance; safe to run repeatedly\n"
+        "RUNSTATS ON TABLE t;\n"
+        "--;\n"
+        "-- last comment\n", &s), 0);
+    CHECK_EQ(s.count, 1);
+    CHECK_STR(s.stmts[0], "RUNSTATS ON TABLE t");
+    sqlscript_free(&s);
+}
+
+static void test_blank_lines(void) {
+    printf("  T5: blank and whitespace-only lines are ignored\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_string(
+        "\n"
+        "   \n"
+        "\t\n"
+        "VALUES 1;\n"
+        "\n"
+        "VALUES 2;\n"
+        "\n", &s), 0);
+    CHECK_EQ(s.count, 2);
+    CHECK_STR(s.stmts[0], "VALUES 1");
+    CHECK_STR(s.stmts[1], "VALUES 2");
+    sqlscript_free(&s);
+}
+
+static void test_multiline_statement(void) {
+    printf("  T6: multi-line statement kept intact\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_string(
+        "DELETE FROM myapp.audit_log\n"
+        "WHERE created_at < CURRENT TIMESTAMP - 30 DAYS;\n", &s), 0);
+    CHECK_EQ(s.count, 1);
+    CHECK_STR(s.stmts[0],
+              "DELETE FROM myapp.audit_log\n"
+              "WHERE created_at < CURRENT TIMESTAMP - 30 DAYS");
+    sqlscript_free(&s);
+}
+
+static void test_empty_and_comments_only(void) {
+    printf("  T7: empty text → 0 statements\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_string("", &s), 0);
+    CHECK_EQ(s.count, 0);
+    sqlscript_free(&s);
+
+    printf("  T8: comments only → 0 statements\n");
+    CHECK_EQ(sqlscript_parse_string(
+        "# only comments\n"
+        "-- and dashes\n"
+        "\n", &s), 0);
+    CHECK_EQ(s.count, 0);
+    sqlscript_free(&s);
+
+    printf("  T8b: NULL text → error\n");
+    CHECK_EQ(sqlscript_parse_string(NULL, &s), -1);
+    sqlscript_free(&s);
+}
+
+static void test_double_semicolon(void) {
+    printf("  T9: ';;' — empty statement is dropped\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_string(
+        "VALUES 1;;\n"
+        ";\n"
+        "VALUES 2\n", &s), 0);
+    CHECK_EQ(s.count, 2);
+    CHECK_STR(s.stmts[0], "VALUES 1");
+    CHECK_STR(s.stmts[1], "VALUES 2");
+    sqlscript_free(&s);
+}
+
+static void test_inline_hash_preserved(void) {
+    printf("  T10: '#' mid-line is not a comment — statement kept intact\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_string(
+        "INSERT INTO t VALUES ('a#b');\n", &s), 0);
+    CHECK_EQ(s.count, 1);
+    CHECK_STR(s.stmts[0], "INSERT INTO t VALUES ('a#b')");
+    sqlscript_free(&s);
+}
+
+static void test_file_not_found(void) {
+    printf("  T11: missing file → error\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_file("fixtures/no_such_file.sql", &s), -1);
+    sqlscript_free(&s);
+}
+
+static void test_fixture_file(void) {
+    printf("  T12: parse fixtures/qa_maintenance.sql\n");
+    sqlscript_t s;
+    CHECK_EQ(sqlscript_parse_file("fixtures/qa_maintenance.sql", &s), 0);
+    CHECK_EQ(s.count, 4);
+
+    /* purge — multi-line DELETE */
+    CHECK(strstr(s.stmts[0], "DELETE FROM myapp.audit_log") != NULL);
+    CHECK(strstr(s.stmts[0], "WHERE created_at") != NULL);
+    /* reorg via ADMIN_CMD */
+    CHECK_STR(s.stmts[1],
+              "CALL SYSPROC.ADMIN_CMD('REORG TABLE myapp.audit_log')");
+    /* runstats via ADMIN_CMD */
+    CHECK_STR(s.stmts[2],
+              "CALL SYSPROC.ADMIN_CMD('RUNSTATS ON TABLE myapp.audit_log"
+              " WITH DISTRIBUTION')");
+    /* final statement without trailing ';' */
+    CHECK_STR(s.stmts[3], "VALUES 1");
+
+    /* no comment markers leak into any statement */
+    for (int i = 0; i < s.count; i++) {
+        CHECK(strstr(s.stmts[i], "--") == NULL);
+        CHECK(s.stmts[i][0] != '#');
+    }
+    sqlscript_free(&s);
+}
+
+int main(void) {
+    printf("=== d10 — SQL script parser tests ===\n\n");
+    test_basic_split();
+    test_no_trailing_semicolon();
+    test_hash_comments();
+    test_sql_comments();
+    test_blank_lines();
+    test_multiline_statement();
+    test_empty_and_comments_only();
+    test_double_semicolon();
+    test_inline_hash_preserved();
+    test_file_not_found();
+    test_fixture_file();
+    print_results("d10_sqlscript");
+    return 0;
+}

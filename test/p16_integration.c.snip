@@ -27,6 +27,7 @@
  *   I14. SQLPrepare + SQLExecute SELECT with WHERE
  *   I15. DROP TABLE + verify row count = 0 from sysibm.sysdummy1
  *   I16. SQLDisconnect
+ *   I17. Multi-column SELECT (NOT NULL / nullable / literal / NULL columns)
  */
 
 #include <stdio.h>
@@ -445,6 +446,59 @@ static void run_live_tests(const char *host, int port,
     rc = SQLExecDirect(hstmt,
         (SQLCHAR *)"SELECT COUNT(*) FROM SDB2P16_TEST", SQL_NTS);
     CHECK_EQ(rc, SQL_ERROR);
+    SQLFreeStmt(hstmt, SQL_CLOSE);
+
+    /* I17: multi-column rows — regression for QRYDTA row-group null
+     * indicator + SQLDARD-derived column nullability. */
+    printf("  I17: multi-column SELECT decode\n");
+    rc = exec(hstmt,
+        "SELECT TABSCHEMA, TABNAME, TYPE FROM SYSCAT.TABLES "
+        "WHERE TABSCHEMA = 'SYSIBM' ORDER BY TABNAME");
+    CHECK(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO);
+    {
+        int nrows = 0, bad = 0;
+        while ((rc = SQLFetch(hstmt)) == SQL_SUCCESS ||
+                rc == SQL_SUCCESS_WITH_INFO) {
+            char sch[130] = {0}, tab[130] = {0}, typ[8] = {0};
+            SQLLEN i1 = 0, i2 = 0, i3 = 0;
+            if (SQLGetData(hstmt, 1, SQL_C_CHAR, sch, sizeof sch, &i1) != SQL_SUCCESS) bad++;
+            if (SQLGetData(hstmt, 2, SQL_C_CHAR, tab, sizeof tab, &i2) != SQL_SUCCESS) bad++;
+            if (SQLGetData(hstmt, 3, SQL_C_CHAR, typ, sizeof typ, &i3) != SQL_SUCCESS) bad++;
+            if (strncmp(sch, "SYSIBM", 6) != 0 || !tab[0] || typ[0] == '\0' ||
+                (unsigned char)typ[0] > 0x7e)
+                bad++;
+            nrows++;
+        }
+        CHECK_EQ(rc, SQL_NO_DATA);
+        CHECK(nrows > 1);
+        CHECK_EQ(bad, 0);
+    }
+    SQLFreeStmt(hstmt, SQL_CLOSE);
+
+    rc = exec(hstmt, "SELECT 7, 8, 'txt' FROM SYSIBM.SYSDUMMY1");
+    CHECK(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO);
+    CHECK_EQ(SQLFetch(hstmt), SQL_SUCCESS);
+    {
+        SQLINTEGER a = -1, b = -1; char t[16] = {0}; SQLLEN ind;
+        CHECK_EQ(SQLGetData(hstmt, 1, SQL_C_LONG, &a, 0, &ind), SQL_SUCCESS);
+        CHECK_EQ(SQLGetData(hstmt, 2, SQL_C_LONG, &b, 0, &ind), SQL_SUCCESS);
+        CHECK_EQ(SQLGetData(hstmt, 3, SQL_C_CHAR, t, sizeof t, &ind), SQL_SUCCESS);
+        CHECK_EQ(a, 7);
+        CHECK_EQ(b, 8);
+        CHECK(strcmp(t, "txt") == 0);
+    }
+    SQLFreeStmt(hstmt, SQL_CLOSE);
+
+    rc = exec(hstmt, "SELECT CAST(NULL AS INTEGER), 7 FROM SYSIBM.SYSDUMMY1");
+    CHECK(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO);
+    CHECK_EQ(SQLFetch(hstmt), SQL_SUCCESS);
+    {
+        SQLINTEGER a = -1, b = -1; SQLLEN i1 = 0, i2 = 0;
+        CHECK_EQ(SQLGetData(hstmt, 1, SQL_C_LONG, &a, 0, &i1), SQL_SUCCESS);
+        CHECK_EQ(SQLGetData(hstmt, 2, SQL_C_LONG, &b, 0, &i2), SQL_SUCCESS);
+        CHECK_EQ(i1, SQL_NULL_DATA);
+        CHECK_EQ(b, 7);
+    }
     SQLFreeStmt(hstmt, SQL_CLOSE);
 
 cleanup:

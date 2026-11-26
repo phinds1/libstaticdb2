@@ -5,9 +5,16 @@
  *   I1.  conn_open + conn_server_version + conn_close
  *   I2.  conn_exec SELECT 1
  *   I3.  engine_query SELECT 1
+ *   I3b. engine_exec_script: full QA script (CREATE/INSERT/0-row purge
+ *        DELETE/RUNSTATS/DROP) — runs before the changelog table is created
+ *        (I4), proving exec-script needs no changelog state; run twice to
+ *        prove it is repeatable and that a 0-row purge does not fail.
  *   I4.  engine_apply: apply sample.delta (first run)
  *   I5.  engine_apply: re-apply sample.delta (idempotent)
  *   I6.  changelog row present after apply
+ *   I6b. engine_exec_script: .delta file with terminator=@ — changeset SQL
+ *        executed (validations skipped), nothing recorded, re-run executes
+ *        again instead of skipping.
  *   I7.  engine_apply: stored proc with @ terminator (first run)
  *   I8.  engine_apply: stored proc idempotent
  *   I9.  engine_apply: full schema lifecycle — apply fixtures/ dir (7 changesets)
@@ -155,6 +162,68 @@ int main(void) {
         }
     }
 
+    /* ── I3b: engine_exec_script — QA script, no changelog ─────────────── */
+    /* Runs BEFORE the first apply (I4), so on a fresh database the
+     * DBDELTA_CHANGELOG table does not exist yet: exec-script must work
+     * without it.  The script is self-contained (creates and drops its own
+     * scratch table), so running it twice must succeed both times with
+     * nothing recorded anywhere.  The 0-row DELETE also regression-tests the
+     * SQLCODE +100 fix: a purge with nothing to purge must not fail. */
+    printf("\n  I3b: engine_exec_script QA script (before changelog exists)\n");
+    {
+        const char *path = "/tmp/db2delta_i3b_qa.sql";
+        FILE *f = fopen(path, "w");
+        CHECK(f != NULL);
+        if (f) {
+            fputs(
+                "# QA maintenance script — self-contained, repeatable\n"
+                "CREATE TABLE qa_i3b_scratch (id INT NOT NULL,\n"
+                "                            created_at TIMESTAMP);\n"
+                "INSERT INTO qa_i3b_scratch VALUES (1, CURRENT TIMESTAMP);\n"
+                "\n"
+                "-- purge rows older than 30 days (none match → 0-row DELETE)\n"
+                "DELETE FROM qa_i3b_scratch\n"
+                "WHERE created_at < CURRENT TIMESTAMP - 30 DAYS;\n"
+                "\n"
+                "# refresh statistics\n"
+                "CALL SYSPROC.ADMIN_CMD('RUNSTATS ON TABLE qa_i3b_scratch');\n"
+                "\n"
+                "-- drop again so the script can be re-run; no trailing ';'\n"
+                "DROP TABLE qa_i3b_scratch\n",
+                f);
+            fclose(f);
+        }
+
+        db2delta_args_t sa = build_args(host, port, db, uid, pwd);
+        sa.mode = MODE_EXEC_SCRIPT;
+        strncpy(sa.exec_script_file, path, sizeof(sa.exec_script_file) - 1);
+
+        engine_result_t result;
+        memset(&result, 0, sizeof(result));
+        r = conn_open(&conn, &sa);
+        CHECK(r == 0);
+        if (r == 0) {
+            int sr = engine_exec_script(&conn, &sa, &result);
+            CHECK(sr == 0);
+            CHECK(result.applied == 5);
+            CHECK(result.failed == 0);
+            conn_close(&conn);
+        }
+
+        printf("  I3b: second run — repeatable, nothing recorded\n");
+        memset(&result, 0, sizeof(result));
+        r = conn_open(&conn, &sa);
+        CHECK(r == 0);
+        if (r == 0) {
+            int sr = engine_exec_script(&conn, &sa, &result);
+            CHECK(sr == 0);
+            CHECK(result.applied == 5);
+            CHECK(result.failed == 0);
+            conn_close(&conn);
+        }
+        remove(path);
+    }
+
     /* ── I4/I5/I6: sample.delta ────────────────────────────────────────── */
     r = conn_open(&conn, &args);
     if (r == 0) {
@@ -205,6 +274,73 @@ int main(void) {
         CHECK(hr == 0);
         CHECK(present == 1);
         conn_close(&conn);
+    }
+
+    /* ── I6b: engine_exec_script on a .delta file ───────────────────────── */
+    /* The greeting-procedure fixture uses terminator=@.  exec-script must
+     * parse the delta header, execute the changeset (skipping validation
+     * sections), and record NOTHING: the changelog has no row for the
+     * changeset afterwards, and a second run executes the statements again
+     * (applied=1, not skipped). */
+    printf("\n  I6b: engine_exec_script .delta file (@ terminator proc)\n");
+    {
+        r = conn_open(&conn, &args);
+        if (r == 0) {
+            conn_exec(&conn, "DELETE FROM DBDELTA_CHANGELOG"
+                            " WHERE CHANGESET='create_greeting_proc'");
+            conn_exec(&conn, "DROP PROCEDURE greeting");
+            conn_close(&conn);
+        }
+
+        db2delta_args_t da = build_args(host, port, db, uid, pwd);
+        da.mode = MODE_EXEC_SCRIPT;
+        strncpy(da.exec_script_file, "fixtures/create_greeting_proc.delta",
+                sizeof(da.exec_script_file) - 1);
+
+        engine_result_t result;
+        memset(&result, 0, sizeof(result));
+        r = conn_open(&conn, &da);
+        CHECK(r == 0);
+        if (r == 0) {
+            int sr = engine_exec_script(&conn, &da, &result);
+            CHECK(sr == 0);
+            /* 1 changeset statement; the validation section is skipped */
+            CHECK(result.applied == 1);
+            CHECK(result.failed == 0);
+            conn_close(&conn);
+        }
+
+        printf("  I6b: changelog row NOT recorded by exec-script\n");
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            int present = 1;
+            int hr = changelog_has(&conn, "create_greeting_proc", &present);
+            CHECK(hr == 0);
+            CHECK(present == 0);
+            conn_close(&conn);
+        }
+
+        printf("  I6b: second run re-executes (no changelog skip)\n");
+        memset(&result, 0, sizeof(result));
+        r = conn_open(&conn, &da);
+        CHECK(r == 0);
+        if (r == 0) {
+            int sr = engine_exec_script(&conn, &da, &result);
+            CHECK(sr == 0);
+            CHECK(result.applied == 1);   /* executed again, CREATE OR REPLACE */
+            CHECK(result.failed == 0);
+            conn_close(&conn);
+        }
+
+        /* drop the procedure so I7 applies it cleanly */
+        r = conn_open(&conn, &args);
+        if (r == 0) {
+            conn_exec(&conn, "DROP PROCEDURE greeting");
+            conn_exec(&conn, "DELETE FROM DBDELTA_CHANGELOG"
+                            " WHERE CHANGESET='create_greeting_proc'");
+            conn_close(&conn);
+        }
     }
 
     /* ── I7/I8: @ terminated stored procedure ──────────────────────────── */

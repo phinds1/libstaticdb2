@@ -2,6 +2,7 @@
 #include "changelog.h"
 #include "scan.h"
 #include "sha256.h"
+#include "sqlscript.h"
 #include "../../include/staticdb2/sql.h"
 #include "../../include/staticdb2/sdb2.h"
 #include <stdio.h>
@@ -96,6 +97,130 @@ int engine_query(db2delta_conn_t *c, const char *sql, int script_mode) {
 
     SQLFreeHandle(SQL_HANDLE_STMT, hstmt);
     return 0;
+}
+
+/* ── engine_exec_script: exec-script subcommand ──────────────────────────── */
+
+/* One-line preview of a (possibly multi-line) SQL statement. */
+static void print_stmt_preview(const char *stmt) {
+    char buf[65];
+    size_t n = 0;
+    const char *p = stmt;
+    while (*p && *p != '\n' && *p != '\r' && n < 64) buf[n++] = *p++;
+    buf[n] = '\0';
+    printf("  %s%s\n", buf, *p ? "..." : "");
+}
+
+/* True if path ends in a .delta extension (case-sensitive, like scan.c). */
+static int file_is_delta(const char *path) {
+    const char *dot = strrchr(path, '.');
+    return dot && strcmp(dot, ".delta") == 0;
+}
+
+/* Execute one script statement, printing progress and updating *result.
+ * cont is the effective continue-on-error flag (CLI OR file header).
+ * Returns 0 = ok, 1 = failed (continue), 2 = failed (stop). */
+static int exec_script_stmt(db2delta_conn_t *c, const char *stmt,
+                            int idx, int total, const char *ctx,
+                            int cont, int script_mode,
+                            engine_result_t *result) {
+    if (!script_mode) {
+        printf("  EXEC  [%d/%d] ", idx, total);
+        print_stmt_preview(stmt);
+    }
+    if (conn_exec(c, stmt) != 0) {
+        fprintf(stderr, "  FAIL  statement %d of %d (%s)%s\n",
+                idx, total, ctx,
+                cont ? " — continuing" : " — aborting");
+        result->failed++;
+        return cont ? 1 : 2;
+    }
+    result->applied++;
+    return 0;
+}
+
+/* .sql script: ';' separated, blank lines and #/-- comment lines ignored. */
+static int exec_plain_script(db2delta_conn_t *c, const db2delta_args_t *args,
+                             engine_result_t *result) {
+    sqlscript_t script;
+    if (sqlscript_parse_file(args->exec_script_file, &script) != 0) {
+        fprintf(stderr, "error: could not read SQL script '%s'\n",
+                args->exec_script_file);
+        return -1;
+    }
+
+    int stop = 0;
+    for (int i = 0; i < script.count && !stop; i++) {
+        int rc = exec_script_stmt(c, script.stmts[i], i + 1, script.count,
+                                  args->exec_script_file,
+                                  args->continue_on_error,
+                                  args->script_mode, result);
+        if (rc == 2) stop = 1;
+    }
+
+    sqlscript_free(&script);
+    return (stop || result->failed > 0) ? -1 : 0;
+}
+
+/* .delta script: parsed with the delta parser so the header applies
+ * (including terminator=@ for stored procedures).  Every changeset
+ * section's SQL is executed in order; validation sections are skipped —
+ * they check results of apply runs and exec-script prints no result sets. */
+static int exec_delta_script(db2delta_conn_t *c, const db2delta_args_t *args,
+                             engine_result_t *result) {
+    delta_file_t df;
+    if (delta_parse_file(args->exec_script_file, &df) != 0) {
+        fprintf(stderr, "error: could not read SQL script '%s'\n",
+                args->exec_script_file);
+        return -1;
+    }
+
+    if (df.section_count == 0)
+        fprintf(stderr, "warning: no sections found in '%s' — nothing to execute\n",
+                args->exec_script_file);
+
+    /* File-level continue-on-error ORs with the CLI flag, as in apply. */
+    int cont = args->continue_on_error || df.continue_on_error;
+
+    int total = 0;
+    for (int si = 0; si < df.section_count; si++)
+        if (df.sections[si].kind == DELTA_CHANGESET)
+            total += df.sections[si].stmt_count;
+
+    int stop = 0, idx = 0;
+    for (int si = 0; si < df.section_count && !stop; si++) {
+        const delta_section_t *sec = &df.sections[si];
+
+        if (sec->kind != DELTA_CHANGESET) {
+            if (!args->script_mode)
+                printf("  SKIP  [validation:%s] — not run by exec-script\n",
+                       sec->name);
+            continue;
+        }
+
+        char ctx[1024];
+        snprintf(ctx, sizeof ctx, "changeset '%s' in '%s'",
+                 sec->name, args->exec_script_file);
+
+        for (int i = 0; i < sec->stmt_count && !stop; i++) {
+            idx++;
+            int rc = exec_script_stmt(c, sec->stmts[i], idx, total, ctx,
+                                      cont, args->script_mode, result);
+            if (rc == 2) stop = 1;
+        }
+    }
+
+    delta_free(&df);
+    return (stop || result->failed > 0) ? -1 : 0;
+}
+
+int engine_exec_script(db2delta_conn_t *c, const db2delta_args_t *args,
+                       engine_result_t *result) {
+    memset(result, 0, sizeof(*result));
+
+    if (file_is_delta(args->exec_script_file))
+        return exec_delta_script(c, args, result);
+    return exec_plain_script(c, args, result);
 }
 
 /* ── engine_apply: main loop ─────────────────────────────────────────────── */

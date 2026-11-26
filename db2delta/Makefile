@@ -20,7 +20,7 @@ CFLAGS  = -std=c11 -Wall -Wextra -I ../include -I src -static \
 
 SNIPRUN = ../snip/sniprun
 
-SRC = src/main.c src/args.c src/conn.c src/changelog.c src/delta.c src/scan.c src/sha256.c src/engine.c
+SRC = src/main.c src/args.c src/conn.c src/changelog.c src/delta.c src/scan.c src/sha256.c src/engine.c src/sqlscript.c
 
 CPPCHECK = cppcheck
 CPPCHECK_FLAGS = --enable=warning,style,performance --std=c11 \
@@ -33,7 +33,7 @@ CPPCHECK_FLAGS = --enable=warning,style,performance --std=c11 \
 
 all: $(TARGET)/db2delta $(TARGET)/db2delta.1.gz
 
-$(TARGET)/db2delta: $(SRC) | $(TARGET)
+$(TARGET)/db2delta: $(SRC) ../target/libstaticdb2.a | $(TARGET)
 	$(CC) $(CFLAGS) -o $@ $(SRC) -x none $(LDFLAGS)
 
 $(TARGET)/db2delta.1.gz: man/db2delta.1 | $(TARGET)
@@ -54,6 +54,7 @@ test:
 	$(SNIPRUN) test/d7_engine.c.snip
 	$(SNIPRUN) test/d8_validation.c.snip
 	$(SNIPRUN) test/d9_env.c.snip
+	$(SNIPRUN) test/d10_sqlscript.c.snip
 # d_integration skipped in unit test run — needs DB2_TEST_HOST
 # Run via: local-integration/tests/run-db2delta-integration.sh
 

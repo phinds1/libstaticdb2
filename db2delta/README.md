@@ -18,6 +18,12 @@ db2delta apply -d db2host:50000/MYDB -u db2inst1 -p mypass ./deltas/
 
 # Run arbitrary SQL
 db2delta exec -d db2host:50000/MYDB -u db2inst1 -p mypass "SELECT COUNT(*) FROM MYTABLE"
+
+# Run a repeatable QA/admin script (no changelog, safe to re-run)
+db2delta exec-script -d db2host:50000/MYDB -u db2inst1 -p mypass qa/maintenance.sql
+
+# Re-load stored procedures from a .delta file (terminator=@ honoured)
+db2delta exec-script -d db2host:50000/MYDB -u db2inst1 -p mypass procs/greeting.delta
 ```
 
 Or create `database.env` in the working directory and just run:
@@ -36,9 +42,10 @@ Usage: db2delta <subcommand> [options]
 Subcommands:
   version                       Print db2delta version and exit
   exec   -d <dsn> -u <user> <SQL>    Execute SQL and print results
+  exec-script -d <dsn> -u <user> <script>    Run a SQL/.delta script (no changelog)
   apply  -d <dsn> -u <user> <file|dir>...   Apply delta files
 
-Options (exec, apply):
+Options (exec, exec-script, apply):
   -d <host[:port]/database>     DB2 connection DSN (port defaults to 50000)
   -u <user>                     DB2 username
   -p <password>                 DB2 password (or set in database.env)
@@ -51,6 +58,7 @@ Examples:
 ```bash
 db2delta version
 db2delta exec -d myhost/MYDB -u db2inst1 "SELECT 1 FROM SYSIBM.SYSDUMMY1"
+db2delta exec-script -d myhost/MYDB -u db2inst1 qa/maintenance.sql
 db2delta apply -d myhost/MYDB -u db2inst1 changes/001_add_users.delta
 db2delta apply -d myhost/MYDB -u db2inst1 -c migrations/
 ```
@@ -141,6 +149,63 @@ The SHA256 column stores a hex-encoded SHA-256 of the canonical changeset SQL
 `db2delta` is **forward-only**. There is no rollback mechanism. If a changeset
 fails, already-applied changesets in the same run remain applied and recorded.
 Use `--continue-on-error` to log errors and proceed, or fix the issue and re-run.
+
+---
+
+## Admin & QA scripts (exec-script)
+
+`exec-script` runs a plain `;`-separated `.sql` file **without touching the
+changelog**: no changelog table is created, read, or written, so the same
+script can be run any number of times. This is intended for QA maintenance
+scripts such as purges, REORGs, and RUNSTATS, where you do not care whether the
+script already ran.
+
+```bash
+db2delta exec-script -d myhost/MYDB -u db2inst1 qa/maintenance.sql
+```
+
+```sql
+# qa/maintenance.sql — safe to run repeatedly
+-- purge old rows
+DELETE FROM myapp.audit_log WHERE created_at < CURRENT TIMESTAMP - 30 DAYS;
+
+CALL SYSPROC.ADMIN_CMD('REORG TABLE myapp.audit_log');
+CALL SYSPROC.ADMIN_CMD('RUNSTATS ON TABLE myapp.audit_log')
+```
+
+Format rules:
+
+| Rule                       | Behaviour                                        |
+|----------------------------|--------------------------------------------------|
+| Statement separator        | `;` (final statement may omit it)                |
+| Blank lines                | ignored                                          |
+| Comment lines (`#`, `--`)  | ignored — `;` inside comments does not split     |
+| Changelog                  | not created, not read, not written               |
+
+`.delta` files are also accepted and are parsed with the full delta header —
+including `terminator=@` (or `-- terminator=@`) for stored procedures with
+internal semicolons. Every *changeset* section's SQL is executed in order;
+validation sections are skipped. Nothing is recorded, so procedure reloads are
+repeatable:
+
+```ini
+-- terminator=@
+[changeset:reload_greeting_proc]
+CREATE OR REPLACE PROCEDURE greeting(IN p_name VARCHAR(50), OUT p_msg VARCHAR(100))
+LANGUAGE SQL
+BEGIN
+  SET p_msg = 'Hello, ' || p_name || '!';
+END@
+```
+
+```bash
+db2delta exec-script -d myhost/MYDB -u db2inst1 procs/greeting.delta
+# run it any number of times — nothing is recorded
+```
+
+By default the run aborts at the first failing statement (exit 1). With
+`-c/--continue-on-error` all statements are attempted and failures are
+reported at the end. Result sets are not printed — use `exec` for that.
 
 ---
 

@@ -8,6 +8,7 @@ typedef enum {
     MODE_SELF_VERSION,  /* -v flag — print tool version, no DB needed */
     MODE_DB_VERSION,    /* version subcommand — query changelog for latest applied delta */
     MODE_EXEC,          /* exec subcommand — execute arbitrary SQL */
+    MODE_EXEC_SCRIPT,   /* exec-script subcommand — run a ; separated .sql file, no changelog */
     MODE_APPLY          /* apply subcommand — apply delta files */
 } db2delta_mode_t;
 
@@ -25,6 +26,8 @@ typedef struct {
     db2delta_mode_t mode;
     /* exec: arbitrary SQL query */
     char query[4096];
+    /* exec-script: path to a ; separated .sql file */
+    char exec_script_file[512];
     /* apply: list of delta files / directories */
     char *sql_files[DB2DELTA_MAX_FILES];
     int   sql_file_count;
