@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "engine.h"
 #include "changelog.h"
 #include "scan.h"
@@ -8,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 
 /* ── pure decision logic ─────────────────────────────────────────────────── */
 
@@ -331,6 +333,103 @@ int engine_apply(db2delta_conn_t *c, const db2delta_args_t *args,
     }
 
     scan_free(paths, path_count);
+    return stop ? -1 : 0;
+}
+
+/* ── engine_apply_hash: apply-hash subcommand ────────────────────────────── */
+
+/* Record-only apply: insert a DBDELTA_CHANGELOG row for every changeset in
+ * one .delta file, as if apply had run it, without executing any of the
+ * file's SQL (validation sections are never run either).  The SHA-256 is
+ * computed from the same canonical form apply would hash, so the rows are
+ * indistinguishable from ones written by a real apply run. */
+int engine_apply_hash(db2delta_conn_t *c, const db2delta_args_t *args,
+                      engine_result_t *result) {
+    memset(result, 0, sizeof(*result));
+
+    /* apply-hash works on exactly one .delta file — never a directory */
+    struct stat st;
+    if (stat(args->apply_hash_file, &st) != 0) {
+        fprintf(stderr, "error: cannot read '%s'\n", args->apply_hash_file);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, S_ISDIR(st.st_mode)
+                        ? "error: apply-hash requires a single .delta file, "
+                          "not a directory\n"
+                        : "error: apply-hash requires a regular .delta file\n");
+        return -1;
+    }
+
+    /* Ensure changelog table exists */
+    if (changelog_ensure(c) != 0) {
+        fprintf(stderr, "error: failed to ensure DBDELTA_CHANGELOG\n");
+        return -1;
+    }
+
+    delta_file_t df;
+    if (delta_parse_file(args->apply_hash_file, &df) != 0) {
+        fprintf(stderr, "error: failed to parse '%s'\n", args->apply_hash_file);
+        return -1;
+    }
+
+    int cs_count = 0;
+    for (int si = 0; si < df.section_count; si++)
+        if (df.sections[si].kind == DELTA_CHANGESET) cs_count++;
+    if (cs_count == 0)
+        fprintf(stderr, "warning: no changesets found in '%s' — nothing to record\n",
+                args->apply_hash_file);
+
+    /* File-level continue-on-error ORs with the CLI flag, as in apply */
+    int cont = args->continue_on_error || df.continue_on_error;
+
+    int stop = 0;
+    for (int si = 0; si < df.section_count && !stop; si++) {
+        const delta_section_t *sec = &df.sections[si];
+
+        /* Only changesets are recorded.  Validation sections are SQL too —
+         * apply-hash never runs them. */
+        if (sec->kind != DELTA_CHANGESET) continue;
+
+        int present = 0;
+        if (changelog_has(c, sec->name, &present) != 0) {
+            fprintf(stderr, "error: changelog_has failed for '%s'\n", sec->name);
+            result->failed++;
+            if (!cont) { stop = 1; break; }
+            continue;
+        }
+
+        if (present) {
+            if (!args->script_mode)
+                printf("  SKIP  [%s] %s (already applied)\n",
+                       args->apply_hash_file, sec->name);
+            result->skipped++;
+            continue;
+        }
+
+        /* Hash the canonical SQL exactly as apply would */
+        char canonical[65536];
+        changeset_canonical(sec, canonical, sizeof(canonical));
+        char sha[65];
+        sha256_hex((const uint8_t *)canonical, strlen(canonical), sha);
+
+        if (!args->script_mode)
+            printf("  RECORD [%s] %s\n", args->apply_hash_file, sec->name);
+
+        if (changelog_record(c, sec->name, args->apply_hash_file, sha,
+                             df.author[0] ? df.author : NULL) != 0) {
+            fprintf(stderr, "  FAIL  [%s] %s — could not record in changelog\n",
+                    args->apply_hash_file, sec->name);
+            result->failed++;
+            if (!cont) { stop = 1; break; }
+            continue;
+        }
+
+        result->applied++;
+        if (!args->script_mode)
+            printf("         → recorded (sha=%.*s...)\n", 8, sha);
+    }
+    delta_free(&df);
     return stop ? -1 : 0;
 }
 

@@ -1,10 +1,10 @@
-# libstaticdb2 — QRYDTA multi-column row decode bug (with validated patch)
+# libstaticdb2 — QRYDTA multi-column row decode bug (+2 related fixes, all validated)
 
 Found while integrating QtSqlView with libstaticdb2 (2026-11-26).
 This file was written by the QtSqlView DB2-support plan; the plan's ground
-rules forbid modifying this repo's source, so the fix is attached as a patch
-below. **It is byte-level validated against both TESTDB and PDDB on DB2
-11.5.9.0** (see "Validation").
+rules forbid modifying this repo's source, so the fixes are attached as
+patches below. **All three are byte-level validated against both TESTDB and
+PDDB on DB2 11.5.9.0** (see "Validation").
 
 ## Symptom
 
@@ -62,6 +62,52 @@ Byte-level evidence (raw row buffers via a diagnostic probe):
 (The trailing `00 64 00 00 00 30 32 30 30 30 ...` in the dumps is the inline
 EOF SQLCA: SQLCODE +100 LE, SQLSTATE "02000" — the lib's +100 handling itself
 is correct.)
+
+## Fix 2: column-name text extraction mangles quoted identifiers
+
+`drda_prepare()` extracts column names from the SQL text (as a substitute
+for the QRYDSC names). Its "skip trailing quoted identifiers" logic
+consumes a bare quoted name entirely, so a select list like
+
+    SELECT "ID", "TXT" FROM "T"
+
+produces EMPTY column names. Any client that quotes identifiers
+(e.g. Qt's QSqlTableModel generates exactly that) then builds broken
+statements (`SET "" = ?`, primary keys that match no record fields).
+
+```diff
+--- src/drda.c  (drda_prepare, "Find the last identifier token" block)
+-                const char *tok_end = item_end;
+-                /* Skip trailing quoted identifiers */
+-                while (tok_end > item && tok_end[-1] == '"') {
+-                    tok_end--;
+-                    while (tok_end > item && tok_end[-1] != '"') tok_end--;
+-                    if (tok_end > item) tok_end--; /* skip opening quote */
+-                    break;
+-                }
+-                /* Walk backwards to find start of last word */
+-                const char *tok_start = tok_end;
+-                while (tok_start > item &&
+-                       (isalnum((unsigned char)tok_start[-1]) || tok_start[-1] == '_'))
+-                    tok_start--;
++                const char *tok_end = item_end;
++                const char *tok_start;
++                if (tok_end > item && tok_end[-1] == '"') {
++                    /* the item ends with a quoted identifier — use the
++                     * quoted content as the column name (a bare quoted
++                     * name like "ID" must not be consumed away to nothing) */
++                    tok_end--;
++                    tok_start = tok_end;
++                    while (tok_start > item && tok_start[-1] != '"')
++                        tok_start--;
++                } else {
++                    /* Walk backwards to find start of last word */
++                    tok_start = tok_end;
++                    while (tok_start > item &&
++                           (isalnum((unsigned char)tok_start[-1]) || tok_start[-1] == '_'))
++                        tok_start--;
++                }
+```
 
 ## Fix (patch)
 
@@ -141,6 +187,10 @@ Patched copy built in a scratch dir and exercised against both
   `CURRENT SERVER`, literals, CASTs, SYSDUMMY1).
 - A full Qt QSqlResult read-path probe (prepare/exec/fetch/record/NULL/
   DML row counts/error mapping) passes against the patched lib.
+- Fix 2 validated with Qt's QSqlTableModel end-to-end: `SELECT "ID", "TXT"
+  FROM "T"` yields proper column names, and the model's generated
+  UPDATE/INSERT/DELETE (submitAll) all execute and persist correctly
+  (edit probe, 27 checks).
 
 ## Notes
 

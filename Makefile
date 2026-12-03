@@ -1,5 +1,5 @@
 CC      = musl-gcc
-CFLAGS  = -std=c11 -Wall -Wextra -I include -I src -static
+CFLAGS  = -std=c11 -Wall -Wextra -I include -I src -static -MMD -MP
 AR      = ar
 ARFLAGS = rcs
 SNIPRUN = ./snip/sniprun
@@ -7,6 +7,12 @@ TARGET  = target
 
 LIB_SRC = src/buf.c src/net.c src/ccsid.c src/dss.c src/ddm.c src/drda.c src/sqlca.c src/fdoca.c src/handles.c src/api.c src/async.c
 LIB_OBJ = $(patsubst src/%.c,$(TARGET)/obj/%.o,$(LIB_SRC))
+
+# Header deps (-MMD -MP): internal headers (drda.h, handles.h, ...) define
+# struct layouts shared by several .c files.  Without auto-deps, editing a
+# header left dependents stale and the archive mixed ABIs — api.c writing
+# past the end of a smaller sdb2_dbc_t (heap corruption in consumers).
+-include $(LIB_OBJ:.o=.d)
 
 .PHONY: all lib test lint clean check db2delta db2delta-test db2delta-lint install deb rpm
 
@@ -43,6 +49,7 @@ test: lib
 	$(SNIPRUN) test/p13_txn.c.snip
 	$(SNIPRUN) test/p14_async.c.snip
 	$(SNIPRUN) test/p15_hard.c.snip
+	$(SNIPRUN) test/p19_sections.c.snip
 # p16 (integration) skipped in unit test run — needs DB2_TEST_HOST
 # Run via: local-integration/tests/run-integration.sh
 
@@ -64,7 +71,7 @@ integration: lib
 	local-integration/tests/run-integration.sh
 
 clean:
-	rm -rf $(TARGET)
+	rm -rf $(TARGET)   # also removes the -MMD .d dep files under target/obj/
 	@# Remove any sniprun test artifacts that failed mid-run
 	rm -f test/*.c test/run_p*
 	$(MAKE) -C db2delta clean

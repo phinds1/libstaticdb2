@@ -641,6 +641,8 @@ static char *expand_sql_params(const char *sql,
         } else if (*p == '?' && !in_quote) {
             /* Substitute parameter pi */
             char lit[512] = "NULL";
+            char *lit_dyn = NULL;   /* heap literal for large binary values */
+            char *litp    = lit;    /* literal to append (lit or lit_dyn) */
             if (pi < n && bindings[pi].active) {
                 sdb2_param_binding_t *pb = &bindings[pi];
                 long ind = pb->ind_ptr ? *pb->ind_ptr : 0L;
@@ -687,6 +689,39 @@ static char *expand_sql_params(const char *sql,
                         *lp   = '\0';
                         break;
                     }
+                    case SQL_C_BINARY: {
+                        /*
+                         * Binary / BLOB parameter → DB2 hex literal
+                         * BX'...'.  (The old fallback emitted the literal
+                         * string '?' — SQLCODE -408 against BLOB columns.)
+                         * Values larger than the 512-byte stack literal
+                         * are allocated dynamically (lit_dyn).
+                         */
+                        const uint8_t *bv =
+                            (const uint8_t *)pb->value_ptr;
+                        size_t blen = (ind >= 0) ? (size_t)ind
+                                                 : (size_t)pb->buf_len;
+                        if (blen * 2 + 4 > sizeof lit) {
+                            lit_dyn = (char *)malloc(blen * 2 + 4);
+                            if (lit_dyn) {
+                                litp = lit_dyn;
+                            } else {
+                                /* OOM: emit NULL rather than a wrong value */
+                                blen = 0;
+                                litp = lit;
+                            }
+                        }
+                        char *lp = litp;
+                        *lp++ = 'B'; *lp++ = 'X'; *lp++ = '\'';
+                        static const char hexdig[] = "0123456789ABCDEF";
+                        for (size_t i = 0; i < blen; i++) {
+                            *lp++ = hexdig[(bv[i] >> 4) & 0x0F];
+                            *lp++ = hexdig[bv[i] & 0x0F];
+                        }
+                        *lp++ = '\'';
+                        *lp   = '\0';
+                        break;
+                    }
                     default:
                         /* Fallback: treat as string */
                         snprintf(lit, sizeof lit, "'?'");
@@ -695,16 +730,19 @@ static char *expand_sql_params(const char *sql,
                 }
             }
             /* Append literal */
-            size_t llen = strlen(lit);
+            size_t llen = strlen(litp);
             if (pos + llen >= alloc - 1) {
                 /* Reallocate */
                 alloc = alloc * 2 + llen + 4;
                 char *np = (char *)realloc(out, alloc);
-                if (!np) { free(out); return NULL; }
+                if (!np) { free(out); free(lit_dyn); return NULL; }
                 out = np;
             }
-            memcpy(out + pos, lit, llen);
+            memcpy(out + pos, litp, llen);
             pos += llen;
+            free(lit_dyn);
+            lit_dyn = NULL;
+            litp    = lit;
             pi++;
             p++;
         } else {

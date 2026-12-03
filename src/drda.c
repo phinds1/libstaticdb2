@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <sys/time.h>
+#include <poll.h>
 
 /* ---- Driver identity strings ---- */
 #define DRDA_PRDID    "SDB01000"       /* product id sent in ACCRDB */
@@ -42,6 +43,61 @@
 #define CP_RDBINTTKN 0x2103u   /* RDB interrupt token */
 #define CP_RDB       0x240Fu   /* RDB manager */
 #define CP_UNICODEMGR 0x1C08u  /* Unicode manager */
+
+/* ---- SDB2_TRACE: env-gated wire trace (debug only, off by default) ----
+ *
+ * SDB2_TRACE=<file> at connect time: every byte received from the server is
+ * appended raw to <file> (decodable DSS stream), and <file>.log receives text
+ * lines "SEND n", "PEEK n" (bytes already readable on the socket just before
+ * a blocking read — shows whether the server pushed a DSS unprompted) and
+ * "RECV n".  Single-connection diagnostic: state is process-global. */
+#include <stdint.h>
+static FILE *g_tr_raw, *g_tr_log, *g_tr_send;
+static void *g_tr_ctx;
+static int (*g_tr_orig_send)(void *, const uint8_t *, size_t);
+static int (*g_tr_orig_recv)(void *, uint8_t *, size_t, size_t *);
+
+static int trace_send(void *ctx, const uint8_t *d, size_t n) {
+    (void)ctx;
+    if (g_tr_send && n > 0) { fwrite(d, 1, n, g_tr_send); fflush(g_tr_send); }
+    fprintf(g_tr_log, "SEND %zu\n", n); fflush(g_tr_log);
+    return g_tr_orig_send(g_tr_ctx, d, n);
+}
+static int trace_recv(void *ctx, uint8_t *buf, size_t len, size_t *nread) {
+    (void)ctx;
+    struct pollfd p = { (int)(intptr_t)g_tr_ctx, POLLIN, 0 };
+    int ready = poll(&p, 1, 0) > 0 && (p.revents & POLLIN);
+    fprintf(g_tr_log, "PEEK %s (want %zu)\n", ready ? "data" : "none", len);
+    int r = g_tr_orig_recv(g_tr_ctx, buf, len, nread);
+    if (r == 0 && nread && *nread > 0) {
+        fwrite(buf, 1, *nread, g_tr_raw); fflush(g_tr_raw);
+        fprintf(g_tr_log, "RECV %zu\n", *nread);
+    }
+    fflush(g_tr_log);
+    return r;
+}
+static void trace_install(drda_conn_t *conn) {
+    const char *path = getenv("SDB2_TRACE");
+    if (!path || !*path || g_tr_raw) return;
+    char lp[1100], sp[1100];
+    snprintf(lp, sizeof lp, "%s.log", path);
+    snprintf(sp, sizeof sp, "%s.send", path);
+    g_tr_raw = fopen(path, "wb");
+    g_tr_log = fopen(lp, "w");
+    g_tr_send = fopen(sp, "wb");
+    if (!g_tr_raw || !g_tr_log || !g_tr_send) {
+        if (g_tr_raw) fclose(g_tr_raw);
+        if (g_tr_log) fclose(g_tr_log);
+        if (g_tr_send) fclose(g_tr_send);
+        g_tr_raw = g_tr_log = g_tr_send = NULL;
+        return;
+    }
+    g_tr_ctx = conn->io_ctx;
+    g_tr_orig_send = conn->io_send;
+    g_tr_orig_recv = conn->io_recv;
+    conn->io_send = trace_send;
+    conn->io_recv = trace_recv;
+}
 
 /* ---- I/O helpers ---- */
 
@@ -422,7 +478,10 @@ drda_conn_t *drda_connect(const char *host, int port,
     conn->fd = SDB2_ERR_NET;  /* sentinel: not connected */
     conn->corr_id  = 0;
     conn->autocommit = 1;     /* default: autocommit ON */
-    conn->next_section = 2;   /* section 1 reserved for EXCSQLIMM; cursor sections start at 2 */
+    /* Section pool: calloc already zeroed section_in_use (all free);
+     * section 1 reserved for EXCSQLIMM, cursor sections start at 2. */
+    memset(conn->section_in_use, 0, sizeof conn->section_in_use);
+    conn->section_hwm = 0;
     conn->diag_msg[0] = '\0';
 
     if (buf_init(&conn->send_buf, 4096) != SDB2_OK) {
@@ -448,6 +507,7 @@ drda_conn_t *drda_connect(const char *host, int port,
     conn->io_ctx  = (void *)(intptr_t)conn->fd;
     conn->io_send = net_blocking_send;
     conn->io_recv = net_blocking_recv;
+    trace_install(conn);
 
     /* 2. Build and send EXCSAT (chained) + ACCSEC */
     int r = build_excsat(conn);
@@ -596,10 +656,15 @@ static int build_pkgnamcsn(buf_t *b, const uint8_t rdbnam[18], uint16_t section)
 }
 
 /*
- * Overwrite sections 2..next_section-1 with a benign SELECT that references
- * no user tables.  This releases the session-level dependency that DB2 holds
- * on user tables through PRPSQLSTT-prepared statements in NULLID.SYSSH200,
- * which would otherwise cause DROP TABLE to fail with SQLCODE -950.
+ * Overwrite every section that has ever been prepared (2..section_hwm) with
+ * a benign SELECT that references no user tables.  This releases the
+ * session-level dependency that DB2 holds on user tables through
+ * PRPSQLSTT-prepared statements in NULLID.SYSSH200, which would otherwise
+ * cause DROP TABLE to fail with SQLCODE -950.
+ *
+ * The high-water mark (not the in-use pool) drives the loop: a recycled
+ * section that is currently free may still hold its last-prepared statement
+ * server-side, so it must be cleared too.
  *
  * Forward declarations for helpers defined later in this file.
  */
@@ -609,11 +674,11 @@ static int recv_dss_chain(drda_conn_t *conn);
 static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt, int parse_cols);
 
 static int drda_clear_prepared_sections(drda_conn_t *conn) {
-    if (conn->next_section <= 2) return SDB2_OK;
+    if (conn->section_hwm < 2) return SDB2_OK;
 
     static const char DUMMY_SQL[] = "SELECT 1 FROM SYSIBM.SYSDUMMY1";
 
-    for (uint16_t sec = 2; sec < conn->next_section; sec++) {
+    for (uint16_t sec = 2; sec <= conn->section_hwm; sec++) {
         int r = build_prpsqlstt(conn, sec);
         if (r) return r;
         r = build_sqlstt_objdss(conn, DUMMY_SQL);
@@ -895,7 +960,39 @@ static int recv_dss_chain(drda_conn_t *conn) {
         uint8_t  fmt     = h[3];
 
         size_t payload_len;
-        if (raw_len & 0x8000) {
+        if (raw_len == 0xFFFF) {
+            /*
+             * Extended DSS — DB2 LUW oversized EXTDTA (one LOB value per
+             * DSS, > 32K).  The real size is derived from the DDM object
+             * header inside the payload (see ai-output/lob-wire-behavior.md
+             * Q2 and dss_ext_payload_len).  Read incrementally: 4 bytes of
+             * DDM header, plus 4 more for the total-size field when the
+             * object header has the high bit set.
+             */
+            r = drda_recv_n(conn, 4);           /* DDM object header */
+            if (r) return r;
+            const uint8_t *ddm = conn->recv_buf.data + hdr_pos + DSS_HDR_LEN;
+            uint16_t obj = ((uint16_t)ddm[0] << 8) | ddm[1];
+            uint16_t cp  = ((uint16_t)ddm[2] << 8) | ddm[3];
+            size_t pre_read = 4;
+
+            if (cp == CP_EXTDTA && (obj & 0x8000)) {
+                r = drda_recv_n(conn, 4);       /* 4-byte BE total value size */
+                if (r) return r;
+                pre_read += 4;
+            }
+
+            size_t full = 0;
+            int er = dss_ext_payload_len(ddm, pre_read, &full);
+            if (er == SDB2_OK && full >= pre_read) {
+                payload_len = full - pre_read;
+            } else if (cp == CP_EXTDTA) {
+                /* Unrecognised object shape — fall back to one max segment. */
+                payload_len = DSS_MAX_LEN - DSS_HDR_LEN - pre_read;
+            } else {
+                payload_len = DSS_MAX_LEN - DSS_HDR_LEN - pre_read;
+            }
+        } else if (raw_len & 0x8000) {
             payload_len = DSS_MAX_LEN - DSS_HDR_LEN;
         } else {
             if (raw_len < DSS_HDR_LEN) return SDB2_ERR_PROTO;
@@ -907,7 +1004,23 @@ static int recv_dss_chain(drda_conn_t *conn) {
         if (r) return r;
 
         /* Stop if not chained. */
-        if (!(fmt & DSS_CHAIN)) break;
+        if (!(fmt & DSS_CHAIN)) {
+            /*
+             * DB2 LUW pushes multi-DSS replies (e.g. CNTQRY →
+             * [EXTDTA][SQLCARD], or [QRYDTA][SQLCARD]) WITHOUT setting the
+             * chain bit on the first DSS.  Drain any DSS that is already
+             * readable on the socket so the reply is fully consumed and the
+             * next CNTQRY is not fed a stale leftover DSS.  The poll() gate
+             * never blocks: unreadable means the server has pushed nothing.
+             */
+            struct pollfd pfd;
+            memset(&pfd, 0, sizeof pfd);
+            pfd.fd = conn->fd;
+            pfd.events = POLLIN;
+            if (conn->fd >= 0 && poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
+                continue;   /* another DSS of this reply is already here */
+            break;
+        }
     }
 
     buf_flip(&conn->recv_buf);
@@ -994,6 +1107,16 @@ static int stmt_lob_append(sdb2_stmt_t *stmt, const uint8_t *data, size_t len) {
     return SDB2_OK;
 }
 
+/* Does the result set contain at least one LOB (externalized) column? */
+static int stmt_has_lob_cols(const fdoca_result_t *cols) {
+    for (int i = 0; i < cols->ncols; i++) {
+        if (cols->cols[i].sdb2_type == SDB2_C_BLOB ||
+            cols->cols[i].sdb2_type == SDB2_C_CLOB)
+            return 1;
+    }
+    return 0;
+}
+
 static int count_lobs_in_row(const fdoca_result_t *cols,
                              const uint8_t *row, size_t row_len) {
     int count = 0;
@@ -1008,14 +1131,19 @@ static int count_lobs_in_row(const fdoca_result_t *cols,
         }
         if (!is_null) {
             if (c->sdb2_type == SDB2_C_BLOB || c->sdb2_type == SDB2_C_CLOB) {
+                /*
+                 * LOB field on the wire: exactly a 4-byte BE value length
+                 * (data is always externalized into EXTDTA — never inline).
+                 * Only a non-empty value (length > 0) produces an EXTDTA and
+                 * therefore consumes a lob_data entry.
+                 */
                 if (offset + 4 > row_len) break;
-                uint32_t ind = ((uint32_t)row[offset] << 24) |
+                uint32_t len = ((uint32_t)row[offset] << 24) |
                                ((uint32_t)row[offset + 1] << 16) |
                                ((uint32_t)row[offset + 2] << 8) |
                                (uint32_t)row[offset + 3];
-                uint8_t extra = (uint8_t)(ind & 0x7Fu);
-                if (ind & 0x80000000u) count++;
-                offset += 4 + extra;
+                if (len > 0) count++;
+                offset += 4;
             } else {
                 size_t sz = fdoca_col_wire_size(c, row + offset, row_len - offset);
                 if (sz == 0) break;
@@ -1026,6 +1154,108 @@ static int count_lobs_in_row(const fdoca_result_t *cols,
     return count;
 }
 
+/*
+ * Append one EXTDTA object's value to stmt->lob_data.
+ *
+ * The DDM object header (already consumed by the caller) tells the shape:
+ *   hdr.len high bit clear: content = [null byte][value], value = hdr.len-5,
+ *     no segment markers (fits a single normal DSS).
+ *   hdr.len high bit set (observed 0x8008): the object spans the WHOLE DSS
+ *     payload (dss_end - rb->pos bytes); content = [4-byte BE total value
+ *     size incl. null byte][null byte][value + segment markers].  Markers
+ *     are 2-byte BE chunk lengths at fixed payload offsets 32761 + k*32767;
+ *     they are stripped while reassembling the value.
+ *
+ * Stored bytes are capped at SDB2_VALUE_STR_MAX — the API never exposes more
+ * (sdb2_value_t is a fixed 4K buffer), and this bounds memory when a result
+ * block carries many large LOBs.
+ */
+static int stmt_lob_append_extdta(sdb2_stmt_t *stmt, buf_t *b,
+                                 const ddm_hdr_t *hdr, size_t dss_end,
+                                 int dss_extended) {
+    const uint8_t *data = b->data + b->pos;
+    size_t avail = buf_remaining(b);
+    size_t content = dss_end - b->pos;   /* object bytes remaining in DSS */
+
+    size_t value_len;   /* total value bytes (markers included) */
+    size_t skip_hdr;    /* content bytes before the first value byte */
+    size_t markers = 0;
+
+    if (hdr->len & 0x8000) {
+        if (content < 5 || avail < 5) return SDB2_ERR_PROTO;
+        uint32_t tot = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+                       ((uint32_t)data[2] << 8)  | (uint32_t)data[3];
+        if (tot == 0 || tot > 0x7FFFFFFFu) return SDB2_ERR_PROTO;
+        value_len = (size_t)tot - 1;
+        skip_hdr = 4 + 1;   /* total-size field + null byte */
+    } else {
+        if (hdr->len < 5 || content < (size_t)hdr->len - 4) return SDB2_ERR_PROTO;
+        /*
+         * Extended DSS (0xFFFF): the object header UNDERCOUNTS by 2 — the
+         * object covers [DDM hdr][null][value] (= hdr.len) and the 2-byte
+         * segment marker spills past it (payload = obj + 2).  Consume the
+         * whole DSS payload.  In a normal DSS the object is exact.
+         */
+        if (!dss_extended)
+            content = (size_t)hdr->len - 4;
+        value_len = (size_t)hdr->len - 5;
+        skip_hdr = 1;       /* null byte */
+    }
+
+    /* Marker count over the payload (DDM hdr included in payload offsets). */
+    {
+        size_t hdr_bytes = (hdr->len & 0x8000) ? 9 : 5;
+        if (hdr_bytes + value_len > 32761)
+            markers = (hdr_bytes + value_len - 32761 + 32766) / 32767;
+    }
+    if (content < skip_hdr + value_len + 2 * markers) {
+        /* Object shorter than the header claims — protocol mismatch. */
+        snprintf(stmt->diag_msg, sizeof(stmt->diag_msg),
+                 "EXTDTA: object content %zu < expected %zu",
+                 content, skip_hdr + value_len + 2 * markers);
+        return SDB2_ERR_PROTO;
+    }
+
+    size_t store = value_len < SDB2_VALUE_STR_MAX ? value_len : SDB2_VALUE_STR_MAX;
+    uint8_t *bufv = (uint8_t *)malloc(store + 1);
+    if (!bufv) return SDB2_ERR_MEM;
+
+    /* Copy value bytes, skipping the 2-byte markers.  Marker positions are
+     * payload offsets 32761 + k*32767; relative to the value stream that is
+     * (32761 - hdr_bytes) + k*32767. */
+    size_t mark_at = (hdr->len & 0x8000) ? (32761 - 9) : (32761 - 5);
+    const uint8_t *src = data + skip_hdr;
+    size_t remaining_wire = value_len;
+    size_t copied = 0;
+    size_t voff = 0;   /* value-stream offset of the next marker */
+    while (copied < store && remaining_wire > 0) {
+        if (markers > 0 && voff == mark_at) {
+            src += 2;
+            remaining_wire = remaining_wire > 2 ? remaining_wire - 2 : 0;
+            markers--;
+            mark_at += 32767;
+            continue;
+        }
+        size_t chunk = remaining_wire;
+        if (markers > 0 && voff + chunk > mark_at) chunk = mark_at - voff;
+        if (chunk > store - copied) chunk = store - copied;
+        memcpy(bufv + copied, src, chunk);
+        copied += chunk;
+        src += chunk;
+        voff += chunk;
+        remaining_wire -= chunk;
+    }
+    bufv[copied] = '\0';
+
+    /* Consume the whole object content so the DSS walk stays aligned. */
+    b->pos += content;
+
+    /* stmt_lob_append copies into its own buffer; free the temp. */
+    int r = stmt_lob_append(stmt, bufv, copied);
+    free(bufv);
+    return r;
+}
+
 /* ---- Parse PRPSQLSTT / OPNQRY reply chains ---- */
 
 /*
@@ -1033,7 +1263,9 @@ static int count_lobs_in_row(const fdoca_result_t *cols,
  * each DDM object.  Used by both drda_prepare (simple SQLCARD check) and
  * drda_open_query (full OPNQRYRM + QRYDSC + QRYDTA handling).
  *
- * parse_cols: if true, handle QRYDSC / OPNQRYRM; else just check SQLCARD.
+ * parse_cols: 1 = open reply (OPNQRYRM + QRYDSC + SQLDARD + QRYDTA);
+ *             2 = CNTQRY continuation reply (QRYDTA only, descriptors known);
+ *             0 = just check SQLCARD.
  */
 static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
                              int parse_cols) {
@@ -1051,7 +1283,7 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
             r = ddm_read_hdr(rb, &hdr);
             if (r) return r;
 
-            if (parse_cols && hdr.cp == CP_OPNQRYRM) {
+            if (parse_cols == 1 && hdr.cp == CP_OPNQRYRM) {
                 uint64_t qid = 0;
                 int sv = 0;
                 r = parse_opnqryrm(rb, &hdr, &qid, &sv);
@@ -1062,11 +1294,11 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
                              "OPNQRYRM: SVRCOD=%d", sv);
                     return SDB2_ERR_PROTO;
                 }
-            } else if (parse_cols && hdr.cp == CP_QRYDSC) {
+            } else if (parse_cols == 1 && hdr.cp == CP_QRYDSC) {
                 r = fdoca_parse_qrydsc(rb, hdr.len - 4, &stmt->cols);
                 if (r) return r;
                 /* Nullability comes from SQLDARD SQLTYPE bit 0 (applied below). */
-            } else if (parse_cols && hdr.cp == CP_SQLDARD && stmt) {
+            } else if (parse_cols == 1 && hdr.cp == CP_SQLDARD && stmt) {
                 /* SQLDARD contains column names (returned when TYPSQLDA sent
                  * in OPNQRY).  Format: null_indicator(1) + SQLDABC(4) +
                  * SQLN(2) + SQLD(2) + per-col[SQLTYPE(2)+SQLLEN(2)+SQLRES(8)
@@ -1106,25 +1338,11 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
                     }
                 }
                 rb->pos = sqldard_end;
-            } else if (parse_cols && hdr.cp == CP_QRYDTA) {
+            } else if (parse_cols && stmt && hdr.cp == CP_QRYDTA) {
                 r = append_qrydta(stmt, rb, hdr.len - 4);
                 if (r) return r;
             } else if (hdr.cp == CP_EXTDTA && stmt) {
-                size_t ext_payload = hdr.len - 4;
-                uint8_t null_byte = 0xFF;
-                if (ext_payload > 0) {
-                    if (buf_get_u8(rb, &null_byte)) return SDB2_ERR_PROTO;
-                    ext_payload--;
-                }
-                if (null_byte == 0xFF || ext_payload == 0) {
-                    if (ext_payload > buf_remaining(rb)) return SDB2_ERR_PROTO;
-                    rb->pos += ext_payload;
-                    r = stmt_lob_append(stmt, NULL, 0);
-                } else {
-                    if (ext_payload > buf_remaining(rb)) return SDB2_ERR_PROTO;
-                    r = stmt_lob_append(stmt, rb->data + rb->pos, ext_payload);
-                    rb->pos += ext_payload;
-                }
+                r = stmt_lob_append_extdta(stmt, rb, &hdr, dss_end, dss.continued);
                 if (r) return r;
             } else if (hdr.cp == CP_ENDQRYRM) {
                 if (stmt) stmt->eof = true;
@@ -1216,23 +1434,38 @@ static int send_cntqry_and_recv(sdb2_stmt_t *stmt) {
     uint32_t qbs = qbs_env ? (uint32_t)atoi(qbs_env) : DEFAULT_QRYBLKSZ;
     if (qbs < 512) qbs = 512;
 
+    /*
+     * Rows can be SPLIT across QRYDTA blocks (DB2 LUW cuts a row mid-value
+     * when it does not fit the remaining block space — see
+     * ai-output/lob-wire-behavior.md Q7).  Carry any pending partial row to
+     * the front of row_buf so the next block's payload concatenates onto it
+     * and the row walk continues seamlessly.  LOB entries are NOT reset:
+     * EXTDTA values arrive one per CNTQRY, streamed independently of block
+     * boundaries, and are indexed globally via lob_row_start.
+     */
+    if (stmt->cur_row) {
+        /* Fold the last served row's LOB count in before its buffer moves. */
+        stmt->lob_row_start +=
+            count_lobs_in_row(&stmt->cols, stmt->cur_row, stmt->cur_row_len);
+        stmt->cur_row     = NULL;
+        stmt->cur_row_len = 0;
+    }
+    size_t carry = 0;
+    if (stmt->row_pos < stmt->row_buf_used) {
+        carry = stmt->row_buf_used - stmt->row_pos;
+        memmove(stmt->row_buf, stmt->row_buf + stmt->row_pos, carry);
+    }
+    stmt->row_buf_used = carry;
+    stmt->row_pos      = 0;
+
     int r = build_cntqry(conn, stmt->section, stmt->qryinsid, qbs);
     if (r) return r;
     r = drda_flush(conn); if (r) return r;
 
     r = recv_dss_chain(conn); if (r) return r;
 
-    /* Reset row buffer for new block. */
-    stmt->row_buf_used = 0;
-    stmt->row_pos      = 0;
-    stmt->eof          = false;  /* might be set again by ENDQRYRM */
-    stmt->cur_row      = NULL;
-    stmt->cur_row_len  = 0;
-    stmt_lob_reset(stmt);
-
-    r = parse_reply_chain(conn, stmt, /*parse_cols=*/0);
-    if (r == SDB2_ERR_SQL) return r;
-    if (r != SDB2_OK) return r;
+    r = parse_reply_chain(conn, stmt, /*parse_cols=*/2);
+    if (r) return r;
 
     return SDB2_OK;
 }
@@ -1241,13 +1474,64 @@ static int send_cntqry_and_recv(sdb2_stmt_t *stmt) {
  * Public Phase 9 API
  * ================================================================ */
 
+/* ---- Section pool ---- */
+
+/*
+ * Take the lowest free section (2..DRDA_PKG_MAX_SECTIONS) from the pool.
+ * Returns the section number, or 0 when every section is assigned to a
+ * live statement.  Never returns 1 (reserved for EXCSQLIMM).
+ */
+static uint16_t drda_section_alloc(drda_conn_t *conn) {
+    for (uint16_t s = 2; s <= DRDA_PKG_MAX_SECTIONS; s++) {
+        if (!conn->section_in_use[s]) {
+            conn->section_in_use[s] = 1;
+            if (s > conn->section_hwm)
+                conn->section_hwm = s;
+            return s;
+        }
+    }
+    return 0;
+}
+
+/* Return a section to the pool.  Out-of-range sections are ignored. */
+static void drda_section_pool_free(drda_conn_t *conn, uint16_t section) {
+    if (section < 2 || section > DRDA_PKG_MAX_SECTIONS) return;
+    conn->section_in_use[section] = 0;
+    /* section_hwm is NOT lowered: the server may still hold the last
+     * statement prepared in this section, so drda_clear_prepared_sections
+     * must keep clearing it (SQLCODE -950 avoidance). */
+}
+
+void drda_release_section(sdb2_stmt_t *stmt) {
+    if (!stmt || stmt->section == 0) return;
+    if (stmt->dbc && stmt->dbc->conn)
+        drda_section_pool_free(stmt->dbc->conn, stmt->section);
+    stmt->section = 0;
+}
+
 int drda_prepare(sdb2_stmt_t *stmt, const char *sql) {
     drda_conn_t *conn = stmt->dbc->conn;
 
-    /* Allocate a section number. */
-    uint16_t section = conn->next_section++;
-    if (conn->next_section > 254) conn->next_section = 1;
-    stmt->section = section;
+    /* A statement handle that is re-prepared (SQLPrepare twice, or the
+     * parameter-expansion re-prepare in SQLExecute) keeps its section and
+     * simply overwrites it server-side — no leak, no pool churn.  Close any
+     * cursor the handle still has open first. */
+    if (stmt->cursor_open)
+        drda_close_cursor(stmt);
+
+    if (stmt->section == 0) {
+        uint16_t section = drda_section_alloc(conn);
+        if (section == 0) {
+            snprintf(conn->diag_msg, sizeof(conn->diag_msg),
+                     "No free DRDA section (%d statements open on this "
+                     "connection; NULLID.SYSSH200 has %d sections)",
+                     DRDA_PKG_MAX_SECTIONS - 1, DRDA_PKG_MAX_SECTIONS);
+            conn->diag_sqlcode = SDB2_ERR_SECTION;
+            return SDB2_ERR_SECTION;
+        }
+        stmt->section = section;
+    }
+    uint16_t section = stmt->section;
 
     int r = build_prpsqlstt(conn, section);
     if (r) return r;
@@ -1460,14 +1744,70 @@ int drda_fetch(sdb2_stmt_t *stmt, const uint8_t **out_row, size_t *out_row_len) 
             size_t         col_avail = remaining - skip;
             size_t         row_bytes = compute_row_wire_size(&stmt->cols,
                                                              col_start, col_avail);
-            if (row_bytes == 0 && col_avail < 2) goto need_more;
+            if (row_bytes == 0) {
+                /*
+                 * compute_row_wire_size returns 0 both when it cannot even
+                 * read a length prefix (fewer than 2 bytes) and when the
+                 * row is TRUNCATED at the block boundary.  Both mean the
+                 * row continues in the next block (DB2 LUW splits rows
+                 * mid-value — ai-output/lob-wire-behavior.md Q7).  Go get
+                 * more data; the partial bytes stay at row_pos and are
+                 * carried by send_cntqry_and_recv.  NEVER return an empty
+                 * "phantom" row here.
+                 */
+                goto need_more;
+            }
 
-            *out_row     = col_start;
-            *out_row_len = row_bytes;
+            /*
+             * Fold the previously served row's LOB count into lob_row_start
+             * NOW (once — cur_row is nulled so the carry in
+             * send_cntqry_and_recv never folds it twice).
+             */
             if (stmt->cur_row != NULL) {
                 stmt->lob_row_start +=
                     count_lobs_in_row(&stmt->cols, stmt->cur_row, stmt->cur_row_len);
+                stmt->cur_row     = NULL;
+                stmt->cur_row_len = 0;
             }
+
+            /*
+             * Lazy per-row LOB drain: EXTDTA values stream one per CNTQRY,
+             * independently of block boundaries (their interleaving with
+             * QRYDTA blocks is the server's choice — Q1).  Serve this row
+             * only once the LOB entries it needs have arrived.  Empty
+             * (length 0) and NULL LOB fields consume no lob entry.
+             */
+            if (stmt_has_lob_cols(&stmt->cols)) {
+                int row_lobs = count_lobs_in_row(&stmt->cols, col_start, row_bytes);
+                if (stmt->lob_count < stmt->lob_row_start + row_lobs) {
+                    /*
+                     * send_cntqry_and_recv may carry row_buf (memmove) —
+                     * col_start would go stale.  Drain, then restart the
+                     * walk from row_pos so everything is recomputed against
+                     * the moved buffer.
+                     */
+                    while (stmt->lob_count < stmt->lob_row_start + row_lobs) {
+                        if (stmt->eof || !stmt->cursor_open) {
+                            snprintf(stmt->diag_msg, sizeof(stmt->diag_msg),
+                                     "EOF with LOB data missing "
+                                     "(have %d, need %d)",
+                                     stmt->lob_count,
+                                     stmt->lob_row_start + row_lobs);
+                            return SDB2_ERR_PROTO;
+                        }
+                        int r = send_cntqry_and_recv(stmt);
+                        if (r) return r;
+                        if (getenv("SDB2_DEBUG_DRAIN"))
+                            fprintf(stderr, "[drain] lob_count=%d row_start=%d row_lobs=%d eof=%d\n",
+                                    stmt->lob_count, stmt->lob_row_start, row_lobs,
+                                    (int)stmt->eof);
+                    }
+                    continue;   /* re-walk from row_pos (post-carry) */
+                }
+            }
+
+            *out_row     = col_start;
+            *out_row_len = row_bytes;
             stmt->cur_row     = col_start;
             stmt->cur_row_len = row_bytes;
             stmt->row_pos += skip + row_bytes;
@@ -1479,9 +1819,14 @@ int drda_fetch(sdb2_stmt_t *stmt, const uint8_t **out_row, size_t *out_row_len) 
 
     need_more:
         {
+            if (stmt->eof || !stmt->cursor_open) return SDB2_ERR_NODATA;
             int r = send_cntqry_and_recv(stmt);
             if (r) return r;
-            if (stmt->row_buf_used == 0) return SDB2_ERR_NODATA;
+            /*
+             * The reply might have brought only LOB data (no row bytes).
+             * Loop: the walk retries on the (possibly still incomplete)
+             * carried row; eof terminates via the checks above.
+             */
         }
     }
 }
@@ -1493,21 +1838,23 @@ void drda_close_cursor(sdb2_stmt_t *stmt) {
         drda_conn_t *conn = stmt->dbc->conn;
 
         /*
-         * When the client hasn't fetched all rows to EOF (eof=false), the
-         * server-side cursor may still be open.  Send CLSQRY to explicitly
-         * close it.  Ignore SYNTAXRM errors — they mean the server already
-         * closed the cursor (e.g., after sending inline SQLCODE=100).
+         * Always send CLSQRY to close the server-side cursor.
          *
-         * For cursors that have already reached EOF server-side (eof=true),
-         * DB2 has already closed the cursor; no CLSQRY is needed.
+         * On DB2 LUW a cursor is NOT closed by exhaustion: after the
+         * ENDQRYRM that ends the row stream the cursor remains open, and
+         * it survives an RDBCMM commit too (CLI-style holdable cursors).
+         * An open cursor pins its package section — PRPSQLSTT into that
+         * section fails with SQL0519N — so a section can only be recycled
+         * (or re-prepared by its own statement handle) after an explicit
+         * CLSQRY.  Errors are ignored: if the server already closed the
+         * cursor (statement error, rollback) the CLSQRY fails harmlessly.
          */
-        if (!stmt->eof) {
-            /* Build and send CLSQRY without QRYINSID.
-             * DB2 LUW returns QRYINSID=0 in OPNQRYRM; sending CLSQRY with
-             * QRYINSID=0 causes SYNTAXRM "cursor not found" because DB2
-             * identifies open cursors by section, not by a zero QRYINSID.
-             * Omitting QRYINSID causes DB2 to close any open cursor on
-             * the given section, which is what we actually want. */
+        {
+            /* CLSQRY (Close Query, 0x2005): PKGNAMCSN + QRYINSID, the two
+             * parameters the DRDA spec requires at SQLAM level 7.  DB2 LUW
+             * returns QRYINSID=0 in OPNQRYRM (it identifies cursors by
+             * package section, not query instance) and accepts the 0 back
+             * here — the DB2 client driver does the same pass-through. */
             buf_t *b = &conn->send_buf;
             conn->corr_id++;
             int r = dss_begin_rqsdss(b, conn->corr_id, /*chained=*/0, /*same_id=*/0);
@@ -1515,6 +1862,10 @@ void drda_close_cursor(sdb2_stmt_t *stmt) {
                 ddm_begin_collection(b, CP_CLSQRY);
                 r = build_pkgnamcsn_section(b, conn->rdbnam_ebcdic, stmt->section);
                 if (r == SDB2_OK) {
+                    /* QRYINSID: 8-byte value from OPNQRYRM (may be 0 on DB2 LUW). */
+                    buf_put_u16(b, 12);
+                    buf_put_u16(b, CP_QRYINSID);
+                    buf_put_u64(b, stmt->qryinsid);
                     ddm_end_collection(b);
                     r = dss_finalize(b);
                 }
@@ -1615,13 +1966,9 @@ static int build_sqldta_params(buf_t *b,
         fdoca_col_t col;
         if (param_desc && i < param_desc->ncols) {
             col = param_desc->cols[i];
-            fprintf(stderr, "[DBG] param %d: drda_type=0x%02X sdb2=%d len=%u nullable=%d\n",
-                    i, col.drda_type, col.sdb2_type, col.length, col.nullable);
         } else {
             col = fdoca_sql_type_to_col(pb->sql_type,
                                         pb->col_size, pb->dec_digits);
-            fprintf(stderr, "[DBG] param %d (fallback): sql_type=%d drda_type=0x%02X\n",
-                    i, pb->sql_type, col.drda_type);
         }
 
         long ind = pb->ind_ptr ? *pb->ind_ptr : 0L;

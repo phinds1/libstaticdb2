@@ -28,6 +28,19 @@ engine_decision_t engine_decide(int already_present, int stmt_failed,
 int engine_apply(db2delta_conn_t *c, const db2delta_args_t *args,
                  engine_result_t *result);
 
+/* Record-only apply (apply-hash subcommand): insert a DBDELTA_CHANGELOG row
+ * for every changeset in the single .delta file named by
+ * args->apply_hash_file, as if apply had run it, WITHOUT executing any SQL
+ * from the file (validation sections are never run either).  For databases
+ * that were updated manually during development, so later apply runs skip
+ * the changesets.
+ * result->applied counts changesets recorded,
+ * result->skipped counts changesets already present in the changelog,
+ * result->failed counts failures.
+ * Returns 0 on success, -1 on error. */
+int engine_apply_hash(db2delta_conn_t *c, const db2delta_args_t *args,
+                      engine_result_t *result);
+
 /* Execute an arbitrary SQL query and print result rows to stdout.
  * Used for the exec subcommand. */
 int engine_query(db2delta_conn_t *c, const char *sql, int script_mode);

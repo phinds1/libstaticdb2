@@ -52,12 +52,13 @@ void args_usage(const char *prog) {
         "  exec     -d <dsn> -u <user> <SQL>         Execute SQL and print results\n"
         "  exec-script -d <dsn> -u <user> <script>    Run a SQL/.delta script (no changelog)\n"
         "  apply    -d <dsn> -u <user> <file|dir>...  Apply delta files\n"
+        "  apply-hash -d <dsn> -u <user> <file.delta>  Record changelog rows only (no SQL run)\n"
         "  help                           Show this help\n"
         "\n"
         "Flags:\n"
         "  -v                             Print db2delta tool version and exit\n"
         "\n"
-        "Options (version, exec, exec-script, apply):\n"
+        "Options (version, exec, exec-script, apply, apply-hash):\n"
         "  -d, --database <host[:port]/db>  DB2 connection string (port defaults to 50000)\n"
         "  -u, --user <user>              DB2 username\n"
         "  -p, --password <password>      DB2 password (or set in database.env)\n"
@@ -74,7 +75,8 @@ void args_usage(const char *prog) {
         "  db2delta exec-script -d myhost/MYDB -u db2inst1 qa/runstats.sql\n"
         "  db2delta exec-script -d myhost/MYDB -u db2inst1 procs/greeting.delta\n"
         "  db2delta apply -d myhost/MYDB -u db2inst1 changes/001_add_users.delta\n"
-        "  db2delta apply -d myhost/MYDB -u db2inst1 -c migrations/\n",
+        "  db2delta apply -d myhost/MYDB -u db2inst1 -c migrations/\n"
+        "  db2delta apply-hash -d myhost/MYDB -u db2inst1 changes/001_add_users.delta\n",
         prog ? prog : "db2delta");
 }
 
@@ -119,6 +121,7 @@ int args_parse(int argc, char **argv, db2delta_args_t *out) {
             else if (strcmp(a, "exec")    == 0) out->mode = MODE_EXEC;
             else if (strcmp(a, "exec-script") == 0) out->mode = MODE_EXEC_SCRIPT;
             else if (strcmp(a, "apply")   == 0) out->mode = MODE_APPLY;
+            else if (strcmp(a, "apply-hash") == 0) out->mode = MODE_APPLY_HASH;
             else if (strcmp(a, "help")    == 0) { /* leave MODE_USAGE */ }
             else {
                 fprintf(stderr, "error: unknown subcommand '%s'\n"
@@ -134,6 +137,15 @@ int args_parse(int argc, char **argv, db2delta_args_t *out) {
                 strncpy(out->exec_script_file, a,
                         sizeof(out->exec_script_file) - 1);
                 out->exec_script_file[sizeof(out->exec_script_file) - 1] = '\0';
+            } else if (out->mode == MODE_APPLY_HASH) {
+                if (out->apply_hash_file[0]) {
+                    fprintf(stderr, "error: apply-hash accepts exactly one .delta file\n");
+                    out->mode = MODE_USAGE;
+                    return -1;
+                }
+                strncpy(out->apply_hash_file, a,
+                        sizeof(out->apply_hash_file) - 1);
+                out->apply_hash_file[sizeof(out->apply_hash_file) - 1] = '\0';
             } else if (out->mode == MODE_APPLY) {
                 if (out->sql_file_count < DB2DELTA_MAX_FILES)
                     out->sql_files[out->sql_file_count++] = argv[i];
@@ -172,6 +184,22 @@ int args_parse(int argc, char **argv, db2delta_args_t *out) {
         fprintf(stderr, "error: apply requires at least one file or directory\n");
         out->mode = MODE_USAGE;
         return -1;
+    }
+
+    if (out->mode == MODE_APPLY_HASH) {
+        if (!out->apply_hash_file[0]) {
+            fprintf(stderr, "error: apply-hash requires exactly one .delta file\n");
+            out->mode = MODE_USAGE;
+            return -1;
+        }
+        /* Must be a .delta file — directories and other files are rejected */
+        size_t len = strlen(out->apply_hash_file);
+        if (len <= 6 || strcmp(out->apply_hash_file + len - 6, ".delta") != 0) {
+            fprintf(stderr, "error: apply-hash requires a .delta file (got '%s')\n",
+                    out->apply_hash_file);
+            out->mode = MODE_USAGE;
+            return -1;
+        }
     }
 
     return 0;

@@ -44,6 +44,7 @@ Subcommands:
   exec   -d <dsn> -u <user> <SQL>    Execute SQL and print results
   exec-script -d <dsn> -u <user> <script>    Run a SQL/.delta script (no changelog)
   apply  -d <dsn> -u <user> <file|dir>...   Apply delta files
+  apply-hash -d <dsn> -u <user> <file.delta>   Record changelog rows only (no SQL run)
 
 Options (exec, exec-script, apply):
   -d <host[:port]/database>     DB2 connection DSN (port defaults to 50000)
@@ -61,6 +62,7 @@ db2delta exec -d myhost/MYDB -u db2inst1 "SELECT 1 FROM SYSIBM.SYSDUMMY1"
 db2delta exec-script -d myhost/MYDB -u db2inst1 qa/maintenance.sql
 db2delta apply -d myhost/MYDB -u db2inst1 changes/001_add_users.delta
 db2delta apply -d myhost/MYDB -u db2inst1 -c migrations/
+db2delta apply-hash -d myhost/MYDB -u db2inst1 changes/001_add_users.delta
 ```
 
 ---
@@ -95,12 +97,12 @@ SELECT COUNT(*) FROM syscat.tables WHERE tabname='USERS';
 
 ### Header keys
 
-| Key                 | Default   | Description                                                   |          |         |
-|---------------------|-----------|---------------------------------------------------------------|----------|---------|
-| `terminator`        | `;`       | Statement separator (use `@` for procedures that contain `;`) |          |         |
-| `continue-on-error` | `false`   | If `true`, errors do not abort the run                        |          |         |
-| `author`            | _(empty)_ | Stored in the changelog                                       |          |         |
-| `logging`           | `warn`    | `debug` \                                                     | `warn` \ | `error` |
+| Key                 | Default   | Description                                                   |
+|---------------------|-----------|---------------------------------------------------------------|
+| `terminator`        | `;`       | Statement separator (use `@` for procedures that contain `;`) |
+| `continue-on-error` | `false`   | If `true`, errors do not abort the run                        |
+| `author`            | _(empty)_ | Stored in the changelog                                       |
+| `logging`           | `warn`    | `debug`, `warn` or `error`                                    |
 
 ### File ordering
 
@@ -175,12 +177,12 @@ CALL SYSPROC.ADMIN_CMD('RUNSTATS ON TABLE myapp.audit_log')
 
 Format rules:
 
-| Rule                       | Behaviour                                        |
-|----------------------------|--------------------------------------------------|
-| Statement separator        | `;` (final statement may omit it)                |
-| Blank lines                | ignored                                          |
-| Comment lines (`#`, `--`)  | ignored — `;` inside comments does not split     |
-| Changelog                  | not created, not read, not written               |
+| Rule                      | Behaviour                                    |
+|---------------------------|----------------------------------------------|
+| Statement separator       | `;` (final statement may omit it)            |
+| Blank lines               | ignored                                      |
+| Comment lines (`#`, `--`) | ignored — `;` inside comments does not split |
+| Changelog                 | not created, not read, not written           |
 
 `.delta` files are also accepted and are parsed with the full delta header —
 including `terminator=@` (or `-- terminator=@`) for stored procedures with
@@ -206,6 +208,30 @@ db2delta exec-script -d myhost/MYDB -u db2inst1 procs/greeting.delta
 By default the run aborts at the first failing statement (exit 1). With
 `-c/--continue-on-error` all statements are attempted and failures are
 reported at the end. Result sets are not printed — use `exec` for that.
+
+---
+
+## Recording manually-applied deltas (apply-hash)
+
+While developing you sometimes apply a delta's SQL by hand — pasted into a CLP
+session, or run through another tool. `apply-hash` inserts the
+`DBDELTA_CHANGELOG` row for every changeset in **one `.delta` file** as if
+`apply` had run it, **without executing any SQL** from the file:
+
+```bash
+db2delta apply-hash -d myhost/MYDB -u db2inst1 changes/001_add_users.delta
+```
+
+| Rule                        | Behaviour                                                               |
+|-----------------------------|-------------------------------------------------------------------------|
+| Files per invocation        | exactly one `.delta` file — directories and multiple files are rejected |
+| SQL execution               | none — no changeset or validation SQL is run                            |
+| SHA-256                     | computed exactly as `apply` computes it                                 |
+| Already-recorded changesets | skipped (idempotent, like `apply`)                                      |
+| Subsequent `apply` runs     | skip the recorded changesets                                            |
+
+Use with care: `apply-hash` does not verify that the database actually matches
+the delta — it trusts that you applied it.
 
 ---
 

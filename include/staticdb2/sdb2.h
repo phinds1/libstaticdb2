@@ -20,6 +20,9 @@ typedef enum {
     SDB2_ERR_UNSUPPORT = -8,  /* feature not yet implemented */
     SDB2_ERR_SQL       = -9,  /* SQL error — see conn->diag_sqlcode */
     SDB2_NEED_WRITE    = -10, /* socket not writable yet; retry after poll(POLLOUT) */
+    SDB2_ERR_SECTION  = -11, /* no free DRDA package section — too many open
+                              * statements on one connection; free a statement
+                              * or use another connection */
 } sdb2_err_t;
 
 /* Opaque handle typedefs — structs defined in later phases. */

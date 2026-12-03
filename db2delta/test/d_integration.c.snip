@@ -24,6 +24,12 @@
  *   I13. changelog: continue-on-error changeset recorded
  *   I14. teardown: schema and objects dropped cleanly
  *   I15. changelog: schema changeset rows removed after teardown
+ *   I16. engine_apply_hash: changeset manually applied by hand is recorded
+ *        without re-running its SQL (CREATE TABLE would fail if it ran —
+ *        table already exists); second apply-hash run skips (idempotent)
+ *   I17. engine_apply: changeset recorded by apply-hash is skipped
+ *   I18. apply_hash_probe: apply-hash records a never-applied changeset and
+ *        executes none of its SQL — probe table absent, validation not run
  */
 #include <stdio.h>
 #include <string.h>
@@ -522,6 +528,155 @@ int main(void) {
                 changelog_has(&conn, names[i], &present);
                 CHECK(present == 0);
             }
+            conn_close(&conn);
+        }
+    }
+
+    /* ── I16: apply-hash — record a manually-applied changeset ──────────── */
+    /* The user story: a delta was applied by hand while developing, and the
+     * changelog should now be updated as if apply had run it. */
+    printf("\n  I16: engine_apply_hash — record manually-applied changeset\n");
+    {
+        /* Pre-clean: users table and row may exist from I4 */
+        r = conn_open(&conn, &args);
+        if (r == 0) {
+            conn_exec(&conn, "DELETE FROM DBDELTA_CHANGELOG"
+                            " WHERE CHANGESET='create_users_table'");
+            conn_exec(&conn, "DROP TABLE users");
+            conn_close(&conn);
+        }
+
+        /* Manually apply the changeset SQL, as a developer would by hand */
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            int mr = conn_exec(&conn,
+                "CREATE TABLE users (id INTEGER, name VARCHAR(64))");
+            CHECK(mr == 0);
+            conn_close(&conn);
+        }
+
+        /* apply-hash must record the changeset WITHOUT executing it — the
+         * changeset SQL (CREATE TABLE users) would fail now, because the
+         * table already exists from the manual apply above. */
+        args.mode = MODE_APPLY_HASH;
+        strncpy(args.apply_hash_file, "fixtures/sample.delta",
+                sizeof(args.apply_hash_file) - 1);
+        engine_result_t result;
+        memset(&result, 0, sizeof(result));
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            int hr = engine_apply_hash(&conn, &args, &result);
+            CHECK(hr == 0);
+            CHECK(result.applied == 1);
+            CHECK(result.skipped == 0);
+            CHECK(result.failed == 0);
+            conn_close(&conn);
+        }
+
+        printf("  I16: changelog row present after apply-hash\n");
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            int present = 0;
+            int cr = changelog_has(&conn, "create_users_table", &present);
+            CHECK(cr == 0);
+            CHECK(present == 1);
+            conn_close(&conn);
+        }
+
+        printf("  I16: second apply-hash run skips (idempotent)\n");
+        memset(&result, 0, sizeof(result));
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            int hr = engine_apply_hash(&conn, &args, &result);
+            CHECK(hr == 0);
+            CHECK(result.applied == 0);
+            CHECK(result.skipped == 1);
+            CHECK(result.failed == 0);
+            conn_close(&conn);
+        }
+    }
+
+    /* ── I17: apply skips a changeset recorded by apply-hash ────────────── */
+    printf("\n  I17: engine_apply skips changeset recorded by apply-hash\n");
+    {
+        args.mode = MODE_APPLY;
+        args.apply_hash_file[0] = '\0';
+        args.sql_file_count = 1;
+        args.sql_files[0] = "fixtures/sample.delta";
+        engine_result_t result;
+        memset(&result, 0, sizeof(result));
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            int ar = engine_apply(&conn, &args, &result);
+            CHECK(ar == 0);
+            CHECK(result.skipped == 1);
+            CHECK(result.applied == 0);
+            CHECK(result.failed == 0);
+            conn_close(&conn);
+        }
+    }
+
+    /* ── I18: apply-hash runs no SQL at all ─────────────────────────────── */
+    /* The probe fixture's changeset creates a table that does not exist, and
+     * its validation would fail (COUNT(*) of a missing table returns 0).
+     * apply-hash must record the changeset while running neither. */
+    printf("\n  I18: apply_hash_probe — no changeset or validation SQL run\n");
+    {
+        /* Pre-clean probe leftovers from a failed prior run */
+        r = conn_open(&conn, &args);
+        if (r == 0) {
+            conn_exec(&conn, "DELETE FROM DBDELTA_CHANGELOG"
+                            " WHERE CHANGESET='apply_hash_probe'");
+            conn_exec(&conn, "DROP TABLE apply_hash_probe");
+            conn_close(&conn);
+        }
+
+        db2delta_args_t ha = build_args(host, port, db, uid, pwd);
+        ha.mode = MODE_APPLY_HASH;
+        strncpy(ha.apply_hash_file, "fixtures/apply_hash_probe.delta",
+                sizeof(ha.apply_hash_file) - 1);
+
+        engine_result_t result;
+        memset(&result, 0, sizeof(result));
+        r = conn_open(&conn, &ha);
+        CHECK(r == 0);
+        if (r == 0) {
+            int hr = engine_apply_hash(&conn, &ha, &result);
+            CHECK(hr == 0);           /* recorded, nothing failed */
+            CHECK(result.applied == 1);
+            CHECK(result.skipped == 0);
+            CHECK(result.failed == 0);
+            conn_close(&conn);
+        }
+
+        printf("  I18: probe table absent — changeset SQL was not executed\n");
+        r = conn_open(&conn, &args);
+        CHECK(r == 0);
+        if (r == 0) {
+            int present = 0;
+            int cr = changelog_has(&conn, "apply_hash_probe", &present);
+            CHECK(cr == 0);
+            CHECK(present == 1);
+            /* The changeset SQL never ran: the probe table does not exist */
+            CHECK(conn_exec(&conn, "SELECT 1 FROM apply_hash_probe") != 0);
+            /* Positive control: this connection executes DDL fine, so the
+             * failure above was the missing table, not a broken connection */
+            CHECK(conn_exec(&conn,
+                  "CREATE TABLE apply_hash_probe (id INT)") == 0);
+            conn_close(&conn);
+        }
+
+        /* cleanup probe objects */
+        r = conn_open(&conn, &args);
+        if (r == 0) {
+            conn_exec(&conn, "DROP TABLE apply_hash_probe");
+            conn_exec(&conn, "DELETE FROM DBDELTA_CHANGELOG"
+                            " WHERE CHANGESET='apply_hash_probe'");
             conn_close(&conn);
         }
     }

@@ -48,6 +48,38 @@ if [[ -x "$DB2DLT" ]]; then
     echo "  apply fixtures/sample.delta (second run — idempotent skip)"
     ${DB2DLT} apply -x ${CS} "${REPO_ROOT}/db2delta/test/fixtures/sample.delta" && echo "  ✅ idempotent OK"
 
+    echo "  apply-hash — record changelog rows without running SQL"
+    # users table exists from the apply test above. Remove the changelog row
+    # to simulate a delta that was applied manually during development.
+    ${DB2DLT} exec ${CS} "DELETE FROM DBDELTA_CHANGELOG WHERE CHANGESET='create_users_table'" >/dev/null
+    # record-only must succeed even though the changeset's CREATE TABLE would
+    # fail if it were actually executed (the table already exists)
+    ${DB2DLT} apply-hash -x ${CS} "${REPO_ROOT}/db2delta/test/fixtures/sample.delta" \
+        && echo "  ✅ apply-hash OK"
+    # a later apply skips the recorded changeset instead of re-running it
+    ${DB2DLT} apply -x ${CS} "${REPO_ROOT}/db2delta/test/fixtures/sample.delta" \
+        && echo "  ✅ apply skips after apply-hash OK"
+    # apply-hash is idempotent
+    ${DB2DLT} apply-hash -x ${CS} "${REPO_ROOT}/db2delta/test/fixtures/sample.delta" \
+        && echo "  ✅ apply-hash idempotent OK"
+    # exactly one .delta file per invocation
+    if ${DB2DLT} apply-hash -x ${CS} \
+         "${REPO_ROOT}/db2delta/test/fixtures/sample.delta" \
+         "${REPO_ROOT}/db2delta/test/fixtures/create_greeting_proc.delta" \
+         >/dev/null 2>&1; then
+        echo "  ❌ apply-hash should reject two files"
+        RC=1
+    else
+        echo "  ✅ apply-hash two-file rejection OK"
+    fi
+    # directories are rejected
+    if ${DB2DLT} apply-hash -x ${CS} "${REPO_ROOT}/db2delta/test/fixtures" >/dev/null 2>&1; then
+        echo "  ❌ apply-hash should reject a directory"
+        RC=1
+    else
+        echo "  ✅ apply-hash directory rejection OK"
+    fi
+
     echo "  exec-script qa script (run 1 — no changelog state)"
     QA_SQL="$(mktemp /tmp/db2delta-qa-XXXXXX.sql)"
     cat > "$QA_SQL" <<'EOF'

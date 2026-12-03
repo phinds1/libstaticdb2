@@ -189,6 +189,65 @@ static void test_exec_script_mode(void) {
     CHECK_STR(a.exec_script_file, "qa.sql");
 }
 
+static void test_apply_hash_mode(void) {
+    printf("  T22: apply-hash -d h/DB -u u a.delta → MODE_APPLY_HASH\n");
+    db2delta_args_t a; memset(&a, 0, sizeof(a));
+    char *argv[] = {"db2delta", "apply-hash", "-d", "h/DB", "-u", "u",
+                    "a.delta", NULL};
+    CHECK_EQ(args_parse(7, argv, &a), 0);
+    CHECK_EQ(a.mode, MODE_APPLY_HASH);
+    CHECK_STR(a.apply_hash_file, "a.delta");
+
+    printf("  T23: apply-hash missing file → error\n");
+    memset(&a, 0, sizeof(a));
+    char *argv2[] = {"db2delta", "apply-hash", "-d", "h/DB", "-u", "u", NULL};
+    CHECK_EQ(args_parse(6, argv2, &a), -1);
+    CHECK_EQ(a.mode, MODE_USAGE);
+
+    printf("  T24: apply-hash two files → error\n");
+    memset(&a, 0, sizeof(a));
+    char *argv3[] = {"db2delta", "apply-hash", "-d", "h/DB", "-u", "u",
+                     "a.delta", "b.delta", NULL};
+    CHECK_EQ(args_parse(8, argv3, &a), -1);
+    CHECK_EQ(a.mode, MODE_USAGE);
+
+    printf("  T25: apply-hash non-.delta file → error\n");
+    memset(&a, 0, sizeof(a));
+    char *argv4[] = {"db2delta", "apply-hash", "-d", "h/DB", "-u", "u",
+                     "qa.sql", NULL};
+    CHECK_EQ(args_parse(7, argv4, &a), -1);
+    CHECK_EQ(a.mode, MODE_USAGE);
+
+    printf("  T26: apply-hash directory → error (no .delta extension)\n");
+    memset(&a, 0, sizeof(a));
+    char *argv5[] = {"db2delta", "apply-hash", "-d", "h/DB", "-u", "u",
+                     "migrations/", NULL};
+    CHECK_EQ(args_parse(7, argv5, &a), -1);
+    CHECK_EQ(a.mode, MODE_USAGE);
+
+    printf("  T27: apply-hash missing -d → error\n");
+    memset(&a, 0, sizeof(a));
+    char *argv6[] = {"db2delta", "apply-hash", "-u", "u", "a.delta", NULL};
+    CHECK(args_parse(5, argv6, &a) != 0 || a.mode == MODE_USAGE);
+
+    printf("  T28: apply-hash with -x -c flags\n");
+    memset(&a, 0, sizeof(a));
+    char *argv7[] = {"db2delta", "apply-hash", "-d", "h/DB", "-u", "u",
+                     "-x", "-c", "a.delta", NULL};
+    CHECK_EQ(args_parse(9, argv7, &a), 0);
+    CHECK_EQ(a.mode, MODE_APPLY_HASH);
+    CHECK_EQ(a.script_mode, 1);
+    CHECK_EQ(a.continue_on_error, 1);
+    CHECK_STR(a.apply_hash_file, "a.delta");
+
+    printf("  T29: apply-hash bare '.delta' filename → error\n");
+    memset(&a, 0, sizeof(a));
+    char *argv8[] = {"db2delta", "apply-hash", "-d", "h/DB", "-u", "u",
+                     ".delta", NULL};
+    CHECK_EQ(args_parse(7, argv8, &a), -1);
+    CHECK_EQ(a.mode, MODE_USAGE);
+}
+
 int main(void) {
     printf("=== Phase 1 — db2delta arg parsing tests ===\n\n");
 
@@ -202,6 +261,7 @@ int main(void) {
     test_password();
     test_subcommand_edge_cases();
     test_exec_script_mode();
+    test_apply_hash_mode();
     print_results("d1_args");
     return 0;
 }

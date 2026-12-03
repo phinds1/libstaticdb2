@@ -34,6 +34,15 @@ db2delta \- 🚧 zero-dependency DB2 schema migration tool
 .IR file.sql | file.delta
 .PP
 .B db2delta
+.B apply\-hash
+.B \-d
+.I host[:port]/db
+.B \-u
+.I user
+.RI [ options ]
+.IR file.delta
+.PP
+.B db2delta
 .B version
 .SH DESCRIPTION
 .B db2delta
@@ -50,7 +59,30 @@ run migrations idempotently.
 .TP
 .B apply
 Connect to DB2 and apply one or more delta files or directories of delta files.
-Skips changesets whose SHA-256 hash is already recorded in the changelog table.
+Skips changesets already recorded in the changelog table and records each
+newly applied one, together with a SHA-256 of its canonical SQL.
+.TP
+.B apply\-hash
+Connect to DB2 and insert a changelog row for every changeset in a single
+.B .delta
+file as if
+.B apply
+had run it, \fBwithout executing any SQL from the file\fR (validation
+sections are not run either).
+Intended for deltas that were applied manually during development — by pasting
+the SQL into a CLP session or running it through another tool — so that later
+.B apply
+runs skip them instead of re-applying.
+Exactly one
+.B .delta
+file must be given; directories and multiple files are rejected.
+Changesets already recorded are skipped, so the command is idempotent.
+The SHA-256 stored is computed exactly as
+.B apply
+would compute it.
+Use with care:
+.B apply\-hash
+does not verify that the database actually matches the delta.
 .TP
 .B exec
 Connect to DB2, execute a single SQL statement, and print the results to
@@ -170,7 +202,7 @@ END@
 .PP
 Each delta file is identified by its SHA-256 hash.
 Once applied, the hash is recorded in the changelog table
-.RB ( DB2DELTA_CHANGELOG )
+.RB ( DBDELTA_CHANGELOG )
 and the changeset will not be re-applied on subsequent runs.
 .SH "SQL SCRIPT FORMAT"
 A script for
@@ -320,6 +352,15 @@ Run a repeatable QA/admin script (purges, RUNSTATS, REORGs):
 .nf
 .RS
 db2delta exec\-script \-d myhost/MYDB \-u db2inst1 qa/maintenance.sql
+.RE
+.fi
+.PP
+Record a delta that was applied manually during development, without
+re-running its SQL:
+.PP
+.nf
+.RS
+db2delta apply\-hash \-d myhost/MYDB \-u db2inst1 changes/001_add_users.delta
 .RE
 .fi
 .PP

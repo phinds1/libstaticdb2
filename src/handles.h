@@ -48,7 +48,6 @@ struct sdb2_env {
 struct sdb2_dbc {
     sdb2_env_t    *env;
     drda_conn_t   *conn;   /* NULL until SQLConnect */
-    uint16_t       next_section; /* 1-254, wraps; used by drda_prepare */
     int            autocommit;   /* 0 = off, 1 = on (default) */
     char           diag_msg[512]; /* last connection-level error (e.g. from SQLConnect) */
     int            diag_sqlcode;

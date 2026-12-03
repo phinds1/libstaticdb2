@@ -101,6 +101,9 @@ static void section(const char *label)
 static void log_failures(const char * test_name)
 {
     FILE *fd = fopen("/tmp/results.log", "a");
+    /* fopen may fail (unwritable /tmp, foreign-owned file) — never
+     * fprintf(NULL, ...): that segfaults and masks the real results. */
+    if (!fd) return;
     fprintf(fd, "FAIL – %s test(s) failed.\n", test_name);
     fclose(fd);
 }

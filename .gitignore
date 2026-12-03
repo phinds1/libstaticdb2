@@ -4,3 +4,4 @@ references/
 *.o
 *.geany
 *.a
+.claude/skills

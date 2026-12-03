@@ -47,13 +47,36 @@
 
 /* ---- Parsed DSS header ---- */
 typedef struct {
-    uint16_t payload_len; /* bytes remaining in DSS after the 6-byte header */
+    size_t   payload_len; /* bytes remaining in DSS after the 6-byte header */
     uint8_t  fmt;         /* raw format byte */
     uint16_t corr_id;     /* correlation id */
     int      chained;     /* 1 → another DSS follows */
     int      same_id;     /* 1 → next DSS has the same corr_id */
     int      continued;   /* 1 → continuation segment (length was 0x7FFF) */
 } dss_hdr_t;
+
+/*
+ * Derive the true payload length of an EXTENDED (length field 0xFFFF) DSS
+ * by peeking the DDM object header at the start of its payload.
+ *
+ * DB2 LUW sends oversized EXTDTA DSSes (one LOB value per DSS, up to 1 MB+)
+ * with the DSS length field set to 0xFFFF; the real size comes from the
+ * leading DDM object header (see ai-output/lob-wire-behavior.md, Q2):
+ *
+ *   obj high bit clear (e.g. 0x7FFD): obj = 4 (DDM hdr) + 1 (null byte) +
+ *     value bytes; payload = obj + 2 (one 2-byte segment marker).
+ *   obj = 0x8008 (high bit set): a 4-byte BE total value size (including
+ *     the null byte) follows the DDM header; payload = 4 + 4 + 1 + value +
+ *     2 * markers, where 2-byte segment markers sit at payload offsets
+ *     32761 + k*32767 (markers = ceil((H + value - 32761) / 32767)).
+ *
+ * payload : first payload byte (immediately after the 6-byte DSS header)
+ * avail   : payload bytes available to peek (needs >= 8)
+ * out     : receives the total payload length
+ * Returns SDB2_OK, SDB2_ERR_PROTO (not an EXTDTA extended DSS), or
+ * SDB2_NEED_MORE (fewer than 8 bytes available to peek).
+ */
+int dss_ext_payload_len(const uint8_t *payload, size_t avail, size_t *out);
 
 /* ---- Writers ---- */
 

@@ -1,0 +1,11 @@
+author=manual
+
+# Probe fixture for apply-hash tests: if apply-hash ever executed this
+# changeset's SQL the apply_hash_probe table would exist in the database.
+[changeset:apply_hash_probe]
+CREATE TABLE apply_hash_probe (id INT)
+
+# If apply-hash ever ran validation sections this one would fail: the probe
+# table does not exist, so COUNT(*) returns a single row with value 0.
+[validation:apply_hash_probe_exists]
+SELECT COUNT(*) FROM syscat.tables WHERE tabname='APPLY_HASH_PROBE'

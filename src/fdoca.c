@@ -250,11 +250,16 @@ size_t fdoca_col_wire_size(const fdoca_col_t *col,
     }
     case SDB2_C_BLOB:
     case SDB2_C_CLOB: {
+        /*
+         * LOB field on the wire: exactly a 4-byte BE value length — the data
+         * itself is ALWAYS externalized into a separate EXTDTA DSS (DB2 LUW
+         * 11.5, verified by wire traces — see ai-output/lob-wire-behavior.md
+         * Q4).  The old "high bit set + N extra length bytes" decode was
+         * wrong and desynced every row walk after the first LOB column.
+         */
         if (avail < 4) return 0;
-        uint32_t ind = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
-                       ((uint32_t)data[2] << 8) | (uint32_t)data[3];
-        uint8_t extra = (uint8_t)(ind & 0x7Fu);
-        return 4u + extra;
+        (void)data;
+        return 4u;
     }
     default:
         return col->length ? col->length : 0;
@@ -536,15 +541,22 @@ int sdb2_stmt_get_col(sdb2_stmt_t *stmt, int col_idx, sdb2_value_t *out) {
     }
 
     if (avail < 4) return SDB2_NEED_MORE;
-    uint32_t lob_ind = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+    uint32_t lob_len = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
                        ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 
-    if ((lob_ind & 0x80000000u) == 0) {
+    if (lob_len == 0) {
+        /* Empty string: a length-0 LOB produces no EXTDTA and no entry. */
         out->v.str.data[0] = '\0';
         out->v.str.len = 0;
         return SDB2_OK;
     }
 
+    /*
+     * Select the lob_data entry for this field: count the non-empty LOB
+     * fields that precede it in this row (each consumed exactly 4 wire
+     * bytes — the data is in EXTDTA), then add the row's base index
+     * (lob_row_start — running count over already-served rows).
+     */
     int lob_offset = 0;
     {
         const uint8_t *wp = stmt->cur_row;
@@ -553,21 +565,22 @@ int sdb2_stmt_get_col(sdb2_stmt_t *stmt, int col_idx, sdb2_value_t *out) {
             const fdoca_col_t *wc = &stmt->cols.cols[i];
             int wnull = 0;
             if (wc->nullable) {
-                if (wa < 1) break;
+                if (wa < 1) return SDB2_ERR_PROTO;
                 wnull = (wp[0] & 0x80) ? 1 : 0;
                 wp++; wa--;
             }
             if (!wnull) {
                 if (wc->sdb2_type == SDB2_C_BLOB || wc->sdb2_type == SDB2_C_CLOB) {
-                    if (wa < 4) break;
-                    uint32_t wind = ((uint32_t)wp[0] << 24) | ((uint32_t)wp[1] << 16) |
-                                    ((uint32_t)wp[2] << 8) | (uint32_t)wp[3];
-                    uint8_t wextra = (uint8_t)(wind & 0x7Fu);
-                    if (wind & 0x80000000u) lob_offset++;
-                    wp += 4 + wextra; wa -= 4 + wextra;
+                    if (wa < 4) return SDB2_ERR_PROTO;
+                    uint32_t wlen = ((uint32_t)wp[0] << 24) |
+                                    ((uint32_t)wp[1] << 16) |
+                                    ((uint32_t)wp[2] << 8) |
+                                    (uint32_t)wp[3];
+                    if (wlen > 0) lob_offset++;
+                    wp += 4; wa -= 4;
                 } else {
                     size_t wsz = fdoca_col_wire_size(wc, wp, wa);
-                    if (wsz == 0) break;
+                    if (wsz == 0) return SDB2_ERR_PROTO;
                     wp += wsz; wa -= wsz;
                 }
             }

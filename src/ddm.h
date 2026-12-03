@@ -44,7 +44,7 @@
 #define CP_PRPSQLSTT 0x200Du  /* Prepare SQL Statement */
 #define CP_RDBCMM    0x200Eu  /* RDB Commit Unit of Work */
 #define CP_RDBRLLBCK 0x200Fu  /* RDB Rollback Unit of Work */
-#define CP_CLSQRY    0x2007u  /* Close Query */
+#define CP_CLSQRY    0x2005u  /* Close Query (0x2007 is DRPPKG — Drop Package!) */
 #define CP_SQLSTT    0x2414u  /* SQL Statement (text payload) */
 #define CP_SQLDTA    0x2412u  /* SQL Data (parameter values for EXCSQLSTT) */
 #define CP_EXTDTA    0x146Cu  /* Externalized Data */

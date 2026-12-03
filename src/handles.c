@@ -13,9 +13,8 @@ void sdb2_env_free(sdb2_env_t *env) {
 sdb2_dbc_t *sdb2_dbc_alloc(sdb2_env_t *env) {
     sdb2_dbc_t *dbc = (sdb2_dbc_t *)calloc(1, sizeof(sdb2_dbc_t));
     if (!dbc) return NULL;
-    dbc->env          = env;
-    dbc->next_section = 1;
-    dbc->autocommit   = 1;  /* autocommit ON by default */
+    dbc->env        = env;
+    dbc->autocommit = 1;  /* autocommit ON by default */
     return dbc;
 }
 
@@ -38,6 +37,7 @@ sdb2_stmt_t *sdb2_stmt_alloc(sdb2_dbc_t *dbc) {
 void sdb2_stmt_free(sdb2_stmt_t *stmt) {
     if (!stmt) return;
     drda_close_cursor(stmt);     /* close cursor on server if still open */
+    drda_release_section(stmt);  /* return PKGNAMCSN section to the pool */
     fdoca_result_free(&stmt->cols);
     fdoca_result_free(&stmt->param_desc);
     free(stmt->row_buf);

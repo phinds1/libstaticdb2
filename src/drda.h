@@ -23,6 +23,23 @@
 /* Maximum size of a diagnostic message stored on the connection. */
 #define DRDA_DIAG_MSG_LEN  512
 
+/*
+ * Highest PKGNAMCSN section number the NULLID.SYSSH200 package accepts.
+ *
+ * The library prepares every statement into the NULLID.SYSSH200 package
+ * (the DB2 LUW "small" dynamic-SQL package, consistency token SYSLVL01).
+ * Its section count is fixed at bind time and is 65 on DB2 LUW 11.5:
+ *   $ db2 "select TOTAL_SECT from syscat.packages
+ *          where PKGSCHEMA='NULLID' and PKGNAME='SYSSH200'"   → 65
+ * Section 1 is reserved for EXCSQLIMM (drda_exec_immediate), so
+ * drda_prepare can hand out sections 2..DRDA_PKG_MAX_SECTIONS
+ * (64 simultaneously prepared query statements per connection).
+ * Sections are recycled: freed statements return their section to the
+ * connection's free pool (drda_release_section), so a connection can run
+ * an unlimited number of sequential queries.
+ */
+#define DRDA_PKG_MAX_SECTIONS 65
+
 typedef struct drda_conn {
     int      fd;            /* socket file descriptor, or -1 if closed */
     buf_t    send_buf;      /* request build buffer */
@@ -51,8 +68,19 @@ typedef struct drda_conn {
     char diag_msg[DRDA_DIAG_MSG_LEN];
     int  diag_sqlcode;
 
-    /* Section counter for prepared statements (PKGNAMCSN section field). */
-    uint16_t next_section;
+    /*
+     * Section allocation pool for prepared statements (PKGNAMCSN section).
+     * Section 1 is reserved for EXCSQLIMM and never allocated here.
+     * section_in_use[s] is 1 while section s (2..DRDA_PKG_MAX_SECTIONS) is
+     * assigned to a live statement; drda_prepare takes the lowest free
+     * section, drda_release_section (called from sdb2_stmt_free, after the
+     * cursor is closed) returns it.
+     */
+    uint8_t  section_in_use[DRDA_PKG_MAX_SECTIONS + 1]; /* index = section no. */
+    uint16_t section_hwm;  /* highest section ever allocated — used by
+                           * drda_clear_prepared_sections() to overwrite every
+                           * section that has ever been prepared (SQLCODE -950
+                           * avoidance for DROP/CREATE/ALTER) */
 
     /*
      * I/O vtable — set by drda_connect() (blocking defaults) or by
@@ -121,13 +149,23 @@ int drda_exec_immediate(drda_conn_t *conn, const char *sql, int32_t *row_count);
 
 /*
  * Prepare a SQL statement (PRPSQLSTT + SQLSTT).
- * Assigns stmt->section from the connection's next_section counter.
+ * Assigns stmt->section from the connection's free-section pool (reuses the
+ * statement's existing section when it is re-prepared).
  * Column descriptors are NOT set here; drda_open_query fills them from QRYDSC.
  *
  * On error, stmt->diag_msg / stmt->diag_sqlcode are set.
- * Returns SDB2_OK or a negative sdb2_err_t.
+ * Returns SDB2_OK or a negative sdb2_err_t (SDB2_ERR_SECTION when all
+ * DRDA_PKG_MAX_SECTIONS-1 query sections are in use).
  */
 int drda_prepare(sdb2_stmt_t *stmt, const char *sql);
+
+/*
+ * Return stmt's PKGNAMCSN section to the connection's free pool and clear
+ * stmt->section.  Call only after the cursor has been closed on the server
+ * (drda_close_cursor) — sdb2_stmt_free does this in the right order.
+ * Safe when the statement was never prepared (section == 0).
+ */
+void drda_release_section(sdb2_stmt_t *stmt);
 
 /*
  * Open a query cursor (OPNQRY).

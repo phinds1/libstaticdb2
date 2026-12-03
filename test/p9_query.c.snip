@@ -68,7 +68,8 @@ static drda_conn_t *make_stub_conn(const char *db) {
     buf_init(&conn->send_buf, 4096);
     buf_init(&conn->recv_buf, 4096);
     conn->corr_id      = 0;
-    conn->next_section = 1;
+    /* calloc zeroed the section pool: all sections free, hwm=0.
+     * First drda_prepare hands out section 2 (1 is reserved). */
     /* Encode RDBNAM to EBCDIC */
     size_t dblen = strlen(db);
     int enc = ccsid_utf8_to_wire(CCSID_EBCDIC,
@@ -415,7 +416,7 @@ static void test_handles(void) {
     CHECK(dbc != NULL);
     CHECK(dbc->env == env);
     CHECK(dbc->conn == NULL);
-    CHECK(dbc->next_section == 1);
+    CHECK(dbc->autocommit == 1);
 
     sdb2_stmt_t *stmt = sdb2_stmt_alloc(dbc);
     CHECK(stmt != NULL);

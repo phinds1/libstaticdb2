@@ -1,0 +1,641 @@
+/* Phase 19 — DRDA package-section recycling tests
+ *
+ * Regression test for: libstaticdb2 runs out of DRDA sections after 64
+ * queries per connection (QtSqlView "Unable to find table" bug).
+ *
+ * The library prepares every statement into NULLID.SYSSH200, which has
+ * TOTAL_SECT=65 on DB2 LUW 11.5: section 1 is reserved for EXCSQLIMM and
+ * sections 2..65 are handed out to prepared statements.  Sections are now
+ * recycled through a per-connection pool: drda_prepare takes the lowest
+ * free section, sdb2_stmt_free (after drda_close_cursor) returns it.
+ *
+ * Fixture tests (no DB2 needed — use a stub conn, fd=-1; drda_prepare
+ * fails at the socket flush but the section pool is fully observable):
+ *   T1.  fresh connection hands out sections 2,3,4... — never section 1
+ *   T2.  released section is reused (lowest free first)
+ *   T3.  re-prepare on the same handle reuses its section (no leak)
+ *   T4.  pool exhaustion returns SDB2_ERR_SECTION + a clear diag message;
+ *        releasing a statement makes a section available again
+ *   T5.  high-water mark tracks every section ever prepared (up to
+ *        DRDA_PKG_MAX_SECTIONS) and is NOT lowered on release —
+ *        drda_clear_prepared_sections must keep clearing recycled
+ *        sections so DROP TABLE does not fail with SQLCODE -950
+ *   T6.  sdb2_stmt_free returns the statement's section to the pool
+ *
+ * Live DB2 tests (skipped unless DB2_TEST_HOST is set):
+ *   L1.  300 sequential SQLExecDirect SELECT open/fetch/free cycles —
+ *        no failures (before the fix: every query after the 64th failed
+ *        with SQLERRRM 42000)
+ *   L2.  200 sequential SQLPrepare/SQLExecute/fetch/free cycles
+ *   L3.  10 cursors open simultaneously, interleaved fetches — identical
+ *        row data (a reused section must not belong to a live statement)
+ *   L4.  64 simultaneous cursors OK; the 65th fails with a clear
+ *        "No free DRDA section" diagnostic; freeing one recovers
+ *   L5.  DROP TABLE succeeds with a recycled section and a live prepared
+ *        section still referencing the table (SQLCODE -950 avoidance)
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "buf.h"
+#include "ccsid.h"
+#include "drda.h"
+#include "handles.h"
+#include "net.h"
+#include "staticdb2/sdb2.h"
+#include "staticdb2/sql.h"
+#include "asserts.h"
+
+static int live_skipped = 0;
+
+/* ================================================================== */
+/* Fixture helpers                                                      */
+/* ================================================================== */
+
+/* Stub connection: calloc zeroed the section pool (all free, hwm=0). */
+static drda_conn_t *make_stub_conn(void) {
+    drda_conn_t *conn = (drda_conn_t *)calloc(1, sizeof(*conn));
+    if (!conn) return NULL;
+    conn->fd = -1;
+    if (buf_init(&conn->send_buf, 4096) != SDB2_OK) {
+        free(conn);
+        return NULL;
+    }
+    if (buf_init(&conn->recv_buf, 4096) != SDB2_OK) {
+        buf_free(&conn->send_buf);
+        free(conn);
+        return NULL;
+    }
+    conn->corr_id = 0;
+    /* Blocking I/O vtable on fd=-1: send() fails with SDB2_ERR_NET at the
+     * flush, after section allocation — exactly what the fixture tests
+     * need to observe the pool without a server. */
+    conn->io_ctx  = (void *)(intptr_t)-1;
+    conn->io_send = net_blocking_send;
+    conn->io_recv = net_blocking_recv;
+    int enc = ccsid_utf8_to_wire(CCSID_EBCDIC, (const uint8_t *)"TESTDB", 6,
+                                 conn->rdbnam_ebcdic, 18);
+    (void)enc;
+    return conn;
+}
+
+static void free_stub_conn(drda_conn_t *conn) {
+    if (!conn) return;
+    buf_free(&conn->send_buf);
+    buf_free(&conn->recv_buf);
+    free(conn);
+}
+
+/* Count of sections currently marked in use. */
+static int pool_in_use_count(const drda_conn_t *conn) {
+    int n = 0;
+    for (int s = 2; s <= DRDA_PKG_MAX_SECTIONS; s++)
+        n += conn->section_in_use[s] != 0;
+    return n;
+}
+
+/*
+ * Prepare on a stub conn: allocation succeeds, the socket flush fails
+ * with SDB2_ERR_NET.  The section stays assigned to the statement.
+ */
+static int stub_prepare(sdb2_stmt_t *stmt) {
+    return drda_prepare(stmt, "SELECT 1 FROM SYSIBM.SYSDUMMY1");
+}
+
+/* ================================================================== */
+/* Fixture tests                                                        */
+/* ================================================================== */
+
+static void test_t1_alloc_order(void) {
+    printf("  T1: fresh conn hands out 2,3,4... — never section 1\n");
+    drda_conn_t *conn = make_stub_conn();
+    CHECK(conn != NULL);
+    if (!conn) return;
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+
+    sdb2_stmt_t *s1 = sdb2_stmt_alloc(dbc);
+    sdb2_stmt_t *s2 = sdb2_stmt_alloc(dbc);
+    sdb2_stmt_t *s3 = sdb2_stmt_alloc(dbc);
+    CHECK_EQ((int)stub_prepare(s1), (int)SDB2_ERR_NET); /* reached the flush */
+    CHECK_EQ((int)stub_prepare(s2), (int)SDB2_ERR_NET);
+    CHECK_EQ((int)stub_prepare(s3), (int)SDB2_ERR_NET);
+    CHECK_EQ((int)s1->section, 2);
+    CHECK_EQ((int)s2->section, 3);
+    CHECK_EQ((int)s3->section, 4);
+    CHECK_EQ(conn->section_in_use[1], 0);   /* section 1 is never handed out */
+    CHECK_EQ(conn->section_in_use[2], 1);
+    CHECK_EQ((int)conn->section_hwm, 4);
+
+    sdb2_stmt_free(s1);
+    sdb2_stmt_free(s2);
+    sdb2_stmt_free(s3);
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    free_stub_conn(conn);
+}
+
+static void test_t2_release_reuse(void) {
+    printf("  T2: released section is reused (lowest free first)\n");
+    drda_conn_t *conn = make_stub_conn();
+    CHECK(conn != NULL);
+    if (!conn) return;
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+
+    sdb2_stmt_t *a = sdb2_stmt_alloc(dbc);
+    sdb2_stmt_t *b = sdb2_stmt_alloc(dbc);
+    sdb2_stmt_t *c = sdb2_stmt_alloc(dbc);
+    (void)stub_prepare(a);
+    (void)stub_prepare(b);
+    (void)stub_prepare(c);
+    CHECK_EQ((int)a->section, 2);
+    CHECK_EQ((int)b->section, 3);
+    CHECK_EQ((int)c->section, 4);
+
+    /* Free b (section 3); the next allocation must take it back. */
+    sdb2_stmt_free(b);
+    CHECK_EQ(conn->section_in_use[3], 0);
+
+    sdb2_stmt_t *d = sdb2_stmt_alloc(dbc);
+    (void)stub_prepare(d);
+    CHECK_EQ((int)d->section, 3);
+
+    /* Free a and c (sections 2 and 4): next alloc takes the lowest, 2. */
+    sdb2_stmt_free(a);
+    sdb2_stmt_free(c);
+    sdb2_stmt_t *e = sdb2_stmt_alloc(dbc);
+    (void)stub_prepare(e);
+    CHECK_EQ((int)e->section, 2);
+
+    sdb2_stmt_free(d);
+    sdb2_stmt_free(e);
+    CHECK_EQ(pool_in_use_count(conn), 0);
+
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    free_stub_conn(conn);
+}
+
+static void test_t3_reprepare_reuses(void) {
+    printf("  T3: re-prepare on the same handle reuses its section\n");
+    drda_conn_t *conn = make_stub_conn();
+    CHECK(conn != NULL);
+    if (!conn) return;
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+
+    sdb2_stmt_t *s = sdb2_stmt_alloc(dbc);
+    (void)stub_prepare(s);
+    CHECK_EQ((int)s->section, 2);
+    CHECK_EQ(pool_in_use_count(conn), 1);
+
+    /* Re-prepare (SQLPrepare twice / SQLExecute param re-prepare):
+     * same handle must NOT take a second section. */
+    for (int i = 0; i < 5; i++) {
+        CHECK_EQ((int)stub_prepare(s), (int)SDB2_ERR_NET);
+        CHECK_EQ((int)s->section, 2);
+        CHECK_EQ(pool_in_use_count(conn), 1);
+    }
+
+    sdb2_stmt_free(s);
+    CHECK_EQ(pool_in_use_count(conn), 0);
+
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    free_stub_conn(conn);
+}
+
+static void test_t4_exhaustion(void) {
+    printf("  T4: pool exhaustion returns a clear error\n");
+    drda_conn_t *conn = make_stub_conn();
+    CHECK(conn != NULL);
+    if (!conn) return;
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+
+    /* Fill every section: 2..DRDA_PKG_MAX_SECTIONS.
+     * hold[] is indexed BY SECTION NUMBER, so it needs one extra slot. */
+    sdb2_stmt_t *hold[DRDA_PKG_MAX_SECTIONS + 1];
+    int n_alloc = 0;
+    for (int i = 0; i <= DRDA_PKG_MAX_SECTIONS; i++) {
+        hold[i] = NULL;
+    }
+    for (uint16_t s = 2; s <= DRDA_PKG_MAX_SECTIONS; s++) {
+        sdb2_stmt_t *st = sdb2_stmt_alloc(dbc);
+        int rc = stub_prepare(st);
+        if (rc == SDB2_ERR_NET) {
+            hold[s] = st;
+            n_alloc++;
+        } else {
+            sdb2_stmt_free(st);
+        }
+    }
+    CHECK_EQ(n_alloc, DRDA_PKG_MAX_SECTIONS - 1); /* 64 sections: 2..65 */
+    CHECK_EQ(pool_in_use_count(conn), DRDA_PKG_MAX_SECTIONS - 1);
+
+    /* The pool is full: drda_prepare must fail BEFORE touching the
+     * socket, with the dedicated error code and message. */
+    sdb2_stmt_t *extra = sdb2_stmt_alloc(dbc);
+    CHECK_EQ((int)stub_prepare(extra), (int)SDB2_ERR_SECTION);
+    CHECK(strstr(conn->diag_msg, "No free DRDA section") != NULL);
+    CHECK_EQ(conn->diag_sqlcode, (int)SDB2_ERR_SECTION);
+    CHECK_EQ((int)extra->section, 0);  /* no section was assigned */
+    sdb2_stmt_free(extra);
+
+    /* Freeing one statement makes its section available again. */
+    sdb2_stmt_free(hold[3]);
+    hold[3] = NULL;
+    sdb2_stmt_t *again = sdb2_stmt_alloc(dbc);
+    CHECK_EQ((int)stub_prepare(again), (int)SDB2_ERR_NET);
+    CHECK_EQ((int)again->section, 3);
+    sdb2_stmt_free(again);
+
+    for (uint16_t s = 2; s <= DRDA_PKG_MAX_SECTIONS; s++)
+        if (hold[s]) sdb2_stmt_free(hold[s]);
+    CHECK_EQ(pool_in_use_count(conn), 0);
+
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    free_stub_conn(conn);
+}
+
+static void test_t5_high_water_mark(void) {
+    printf("  T5: high-water mark survives release (for -950 clearing)\n");
+    drda_conn_t *conn = make_stub_conn();
+    CHECK(conn != NULL);
+    if (!conn) return;
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+
+    /* Exercise a few sections up to 10, then release them all. */
+    sdb2_stmt_t *st[9];
+    for (int i = 0; i < 9; i++) {
+        st[i] = sdb2_stmt_alloc(dbc);
+        (void)stub_prepare(st[i]);
+    }
+    CHECK_EQ((int)conn->section_hwm, 10);
+    for (int i = 0; i < 9; i++) {
+        sdb2_stmt_free(st[i]);
+    }
+    /* The pool is empty but the high-water mark must remain: recycled
+     * sections may still hold their last prepared statement server-side,
+     * and drda_clear_prepared_sections must keep clearing them. */
+    CHECK_EQ(pool_in_use_count(conn), 0);
+    CHECK_EQ((int)conn->section_hwm, 10);
+
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    free_stub_conn(conn);
+}
+
+static void test_t6_stmt_free_releases(void) {
+    printf("  T6: sdb2_stmt_free returns the section to the pool\n");
+    drda_conn_t *conn = make_stub_conn();
+    CHECK(conn != NULL);
+    if (!conn) return;
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+
+    sdb2_stmt_t *s = sdb2_stmt_alloc(dbc);
+    (void)stub_prepare(s);
+    CHECK_EQ((int)s->section, 2);
+    CHECK_EQ(conn->section_in_use[2], 1);
+
+    sdb2_stmt_free(s);
+    CHECK_EQ(conn->section_in_use[2], 0);
+
+    /* A never-prepared statement frees cleanly too. */
+    sdb2_stmt_t *n = sdb2_stmt_alloc(dbc);
+    CHECK_EQ((int)n->section, 0);
+    sdb2_stmt_free(n);
+    CHECK_EQ(pool_in_use_count(conn), 0);
+
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    free_stub_conn(conn);
+}
+
+/* ================================================================== */
+/* Live DB2 tests                                                       */
+/* ================================================================== */
+
+static SQLHDBC live_hdbc;
+
+static void print_diag(SQLSMALLINT htype, SQLHANDLE h, const char *ctx) {
+    SQLCHAR state[6] = {0}, msg[512] = {0};
+    SQLINTEGER native = 0;
+    SQLSMALLINT mlen = 0;
+    SQLGetDiagRec(htype, h, 1, state, &native, msg, sizeof msg, &mlen);
+    printf("  [diag %s] state=%.5s native=%d msg=%s\n", ctx, state,
+           (int)native, (char *)msg);
+}
+
+/* L1: 300 sequential SQLExecDirect SELECT open/fetch/free cycles. */
+static void live_l1_execdirect_cycles(void) {
+    printf("  L1: 300 sequential SQLExecDirect/fetch/free cycles\n");
+    int fails = 0, first_fail = -1;
+    for (int i = 0; i < 300; i++) {
+        SQLHSTMT h = SQL_NULL_HANDLE;
+        SQLAllocHandle(SQL_HANDLE_STMT, live_hdbc, &h);
+        SQLRETURN rc = SQLExecDirect(h,
+            (SQLCHAR *)"SELECT RTRIM(TABSCHEMA), RTRIM(TABNAME) FROM SYSCAT.TABLES "
+                       "WHERE TABSCHEMA = 'SYSIBM' FETCH FIRST 5 ROWS ONLY",
+            SQL_NTS);
+        if (rc != SQL_SUCCESS && rc != SQL_SUCCESS_WITH_INFO) {
+            if (first_fail < 0) { first_fail = i; print_diag(SQL_HANDLE_STMT, h, "L1 exec"); }
+            fails++;
+            SQLFreeHandle(SQL_HANDLE_STMT, h);
+            continue;
+        }
+        while ((rc = SQLFetch(h)) == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO) { }
+        if (rc != SQL_NO_DATA) {
+            if (first_fail < 0) { first_fail = i; print_diag(SQL_HANDLE_STMT, h, "L1 fetch"); }
+            fails++;
+        }
+        SQLFreeHandle(SQL_HANDLE_STMT, h);
+    }
+    printf("    L1: %d/300 failed (first failing i=%d)\n", fails, first_fail);
+    CHECK_EQ(fails, 0);
+    CHECK_EQ(first_fail, -1);
+}
+
+/* L2: 200 sequential SQLPrepare/SQLExecute/fetch/free cycles. */
+static void live_l2_prepare_cycles(void) {
+    printf("  L2: 200 sequential SQLPrepare/SQLExecute/free cycles\n");
+    int fails = 0, first_fail = -1;
+    for (int i = 0; i < 200; i++) {
+        SQLHSTMT h = SQL_NULL_HANDLE;
+        SQLAllocHandle(SQL_HANDLE_STMT, live_hdbc, &h);
+        SQLRETURN rc = SQLPrepare(h,
+            (SQLCHAR *)"SELECT RTRIM(TABNAME) FROM SYSCAT.TABLES "
+                       "WHERE TABSCHEMA = 'SYSIBM' FETCH FIRST 3 ROWS ONLY",
+            SQL_NTS);
+        if (rc == SQL_SUCCESS)
+            rc = SQLExecute(h);
+        if (rc == SQL_SUCCESS || rc == SQL_NO_DATA) {
+            while ((rc = SQLFetch(h)) == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO) { }
+            if (rc != SQL_NO_DATA) { if (first_fail < 0) first_fail = i; fails++; }
+        } else {
+            if (first_fail < 0) { first_fail = i; print_diag(SQL_HANDLE_STMT, h, "L2"); }
+            fails++;
+        }
+        SQLFreeHandle(SQL_HANDLE_STMT, h);
+    }
+    printf("    L2: %d/200 failed (first failing i=%d)\n", fails, first_fail);
+    CHECK_EQ(fails, 0);
+    CHECK_EQ(first_fail, -1);
+}
+
+/* L3: 10 cursors open simultaneously, interleaved fetch, identical data. */
+static void live_l3_simultaneous_cursors(void) {
+    printf("  L3: 10 simultaneous cursors, interleaved fetch\n");
+    enum { N = 10, ROWS = 6 };
+    SQLHSTMT hs[N];
+    char got[N][ROWS][130];
+    int rows[N];
+
+    for (int i = 0; i < N; i++) {
+        hs[i] = SQL_NULL_HANDLE;
+        rows[i] = 0;
+        SQLAllocHandle(SQL_HANDLE_STMT, live_hdbc, &hs[i]);
+        SQLRETURN rc = SQLExecDirect(hs[i],
+            (SQLCHAR *)"SELECT RTRIM(TABNAME) FROM SYSCAT.TABLES "
+                       "WHERE TABSCHEMA = 'SYSIBM' ORDER BY TABNAME "
+                       "FETCH FIRST 6 ROWS ONLY", SQL_NTS);
+        if (rc != SQL_SUCCESS) {
+            print_diag(SQL_HANDLE_STMT, hs[i], "L3 open");
+            CHECK(0 && "L3: open failed");
+            for (int j = 0; j <= i; j++) if (hs[j]) SQLFreeHandle(SQL_HANDLE_STMT, hs[j]);
+            return;
+        }
+    }
+
+    int fetching = 1;
+    while (fetching) {
+        fetching = 0;
+        for (int i = 0; i < N; i++) {
+            if (rows[i] >= ROWS) continue;
+            SQLLEN ind = 0;
+            SQLRETURN rc = SQLBindCol(hs[i], 1, SQL_C_CHAR, got[i][rows[i]],
+                                      129, &ind);
+            CHECK_EQ((int)rc, (int)SQL_SUCCESS);
+            rc = SQLFetch(hs[i]);
+            if (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO) {
+                rows[i]++;
+                if (rows[i] < ROWS) fetching = 1;
+            } else if (rc != SQL_NO_DATA) {
+                print_diag(SQL_HANDLE_STMT, hs[i], "L3 fetch");
+                CHECK(0 && "L3: fetch failed");
+                fetching = 0;
+                break;
+            }
+        }
+    }
+
+    int bad = 0;
+    for (int i = 0; i < N; i++) {
+        if (rows[i] != rows[0]) {
+            printf("    L3: cursor %d fetched %d rows, cursor 0 fetched %d\n",
+                   i, rows[i], rows[0]);
+            bad++;
+        }
+        for (int r = 0; r < rows[0] && r < rows[i]; r++) {
+            if (strcmp(got[0][r], got[i][r]) != 0) {
+                printf("    L3: cursor %d row %d '%s' != '%s'\n",
+                       i, r, got[i][r], got[0][r]);
+                bad++;
+            }
+        }
+    }
+    printf("    L3: %d cursors x %d rows, mismatches=%d\n", N, rows[0], bad);
+    CHECK_EQ(bad, 0);
+    CHECK(rows[0] > 0);
+
+    for (int i = 0; i < N; i++) SQLFreeHandle(SQL_HANDLE_STMT, hs[i]);
+}
+
+/* L4: 64 simultaneous cursors OK; 65th fails cleanly; freeing recovers. */
+static void live_l4_exhaustion(void) {
+    printf("  L4: 64 simultaneous cursors, 65th fails with clear error\n");
+    enum { N = 70 };
+    SQLHSTMT hs[N];
+    int opened = 0;
+    for (int i = 0; i < N; i++) {
+        hs[i] = SQL_NULL_HANDLE;
+        SQLAllocHandle(SQL_HANDLE_STMT, live_hdbc, &hs[i]);
+        SQLRETURN rc = SQLExecDirect(hs[i],
+            (SQLCHAR *)"SELECT RTRIM(TABNAME) FROM SYSCAT.TABLES "
+                       "WHERE TABSCHEMA = 'SYSIBM' FETCH FIRST 1 ROW ONLY",
+            SQL_NTS);
+        if (rc == SQL_SUCCESS) { opened++; continue; }
+        SQLCHAR state[6] = {0}, msg[512] = {0};
+        SQLINTEGER native = 0;
+        SQLSMALLINT mlen = 0;
+        SQLGetDiagRec(SQL_HANDLE_STMT, hs[i], 1, state, &native, msg,
+                      sizeof msg, &mlen);
+        CHECK(strstr((char *)msg, "No free DRDA section") != NULL);
+        if (i == DRDA_PKG_MAX_SECTIONS - 1) {
+            /* First failure must be the 65th simultaneous statement. */
+            printf("    L4: stmt %d (65th) fails as expected: %s\n", i, msg);
+            CHECK(strstr((char *)msg, "No free DRDA section") != NULL);
+        }
+        SQLFreeHandle(SQL_HANDLE_STMT, hs[i]);
+        hs[i] = SQL_NULL_HANDLE;
+    }
+    printf("    L4: opened %d simultaneous cursors\n", opened);
+    CHECK_EQ(opened, DRDA_PKG_MAX_SECTIONS - 1);
+
+    /* Free one; the next query must succeed on the recycled section. */
+    SQLFreeHandle(SQL_HANDLE_STMT, hs[0]);
+    hs[0] = SQL_NULL_HANDLE;
+    SQLHSTMT again = SQL_NULL_HANDLE;
+    SQLAllocHandle(SQL_HANDLE_STMT, live_hdbc, &again);
+    SQLRETURN rc = SQLExecDirect(again,
+        (SQLCHAR *)"SELECT RTRIM(TABNAME) FROM SYSCAT.TABLES "
+                   "WHERE TABSCHEMA = 'SYSIBM' FETCH FIRST 1 ROW ONLY", SQL_NTS);
+    printf("    L4: after freeing one, next query rc=%d\n", (int)rc);
+    CHECK_EQ((int)rc, (int)SQL_SUCCESS);
+
+    SQLFreeHandle(SQL_HANDLE_STMT, again);
+    for (int i = 0; i < N; i++)
+        if (hs[i]) SQLFreeHandle(SQL_HANDLE_STMT, hs[i]);
+}
+
+/* L5: DROP TABLE while prepared sections (recycled + live) reference it. */
+static void live_l5_drop_with_prepared_sections(void) {
+    printf("  L5: DROP TABLE with outstanding prepared sections (-950)\n");
+    SQLHSTMT h = SQL_NULL_HANDLE;
+    SQLAllocHandle(SQL_HANDLE_STMT, live_hdbc, &h);
+
+    SQLExecDirect(h, (SQLCHAR *)"DROP TABLE SDB2P19_TEST", SQL_NTS);
+    SQLFreeStmt(h, SQL_CLOSE);
+
+    SQLRETURN rc = SQLExecDirect(h,
+        (SQLCHAR *)"CREATE TABLE SDB2P19_TEST (ID INTEGER)", SQL_NTS);
+    if (rc != SQL_SUCCESS) {
+        print_diag(SQL_HANDLE_STMT, h, "L5 create");
+        live_skipped++;
+        SQLFreeHandle(SQL_HANDLE_STMT, h);
+        return;
+    }
+    SQLFreeStmt(h, SQL_CLOSE);
+
+    /* Recycled section: run a SELECT and free the handle — the section
+     * returns to the pool but still holds the prepared statement. */
+    {
+        SQLHSTMT s = SQL_NULL_HANDLE;
+        SQLAllocHandle(SQL_HANDLE_STMT, live_hdbc, &s);
+        rc = SQLExecDirect(s, (SQLCHAR *)"SELECT ID FROM SDB2P19_TEST", SQL_NTS);
+        CHECK(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO);
+        if (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO) {
+            SQLINTEGER id = 0; SQLLEN ind = 0;
+            SQLBindCol(s, 1, SQL_C_LONG, &id, sizeof id, &ind);
+            SQLFetch(s);  /* one row: the empty-select NO_DATA is fine too */
+        }
+        SQLFreeHandle(SQL_HANDLE_STMT, s);  /* cursor closed + section freed */
+    }
+
+    /* Live prepared section: SQLPrepare only — cursor never opened. */
+    SQLHSTMT live = SQL_NULL_HANDLE;
+    SQLAllocHandle(SQL_HANDLE_STMT, live_hdbc, &live);
+    rc = SQLPrepare(live, (SQLCHAR *)"SELECT ID FROM SDB2P19_TEST WHERE ID = 1", SQL_NTS);
+    CHECK(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO);
+
+    /* DROP must succeed even though sections still reference the table:
+     * drda_exec_immediate clears every section ever prepared (hwm). */
+    rc = SQLExecDirect(h, (SQLCHAR *)"DROP TABLE SDB2P19_TEST", SQL_NTS);
+    printf("    L5: DROP TABLE rc=%d (%s)\n", (int)rc,
+           rc == SQL_SUCCESS ? "OK — no -950" : "FAILED");
+    CHECK(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO);
+
+    SQLFreeHandle(SQL_HANDLE_STMT, live);
+    SQLFreeHandle(SQL_HANDLE_STMT, h);
+}
+
+static void run_live_tests(const char *host, int port,
+                            const char *db, const char *uid, const char *pwd) {
+    printf("\n--- Live DB2 tests (host=%s:%d db=%s) ---\n", host, port, db);
+
+    SQLHENV henv = SQL_NULL_HANDLE;
+    SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &henv);
+    SQLAllocHandle(SQL_HANDLE_DBC, henv, &live_hdbc);
+
+    char cs[512];
+    snprintf(cs, sizeof cs, "HOSTNAME=%s;PORT=%d;DATABASE=%s;UID=%s;PWD=%s",
+             host, port, db, uid, pwd);
+    SQLRETURN rc = SQLDriverConnect(live_hdbc, NULL, (SQLCHAR *)cs, SQL_NTS,
+                                    NULL, 0, NULL, SQL_DRIVER_NOPROMPT);
+    if (rc != SQL_SUCCESS) {
+        print_diag(SQL_HANDLE_DBC, live_hdbc, "SQLDriverConnect");
+        printf("  SKIP live tests: connect failed\n");
+        live_skipped += 5;
+        SQLFreeHandle(SQL_HANDLE_DBC, live_hdbc);
+        SQLFreeHandle(SQL_HANDLE_ENV, henv);
+        live_hdbc = SQL_NULL_HANDLE;
+        return;
+    }
+
+    live_l1_execdirect_cycles();
+    live_l2_prepare_cycles();
+    live_l3_simultaneous_cursors();
+    live_l4_exhaustion();
+    live_l5_drop_with_prepared_sections();
+
+    SQLDisconnect(live_hdbc);
+    SQLFreeHandle(SQL_HANDLE_DBC, live_hdbc);
+    SQLFreeHandle(SQL_HANDLE_ENV, henv);
+    live_hdbc = SQL_NULL_HANDLE;
+}
+
+/* ================================================================== */
+/* main                                                                 */
+/* ================================================================== */
+
+int main(void) {
+    printf("=== Phase 19 — DRDA section recycling ===\n\n");
+    printf("--- Fixture tests (no DB2 needed) ---\n");
+
+    test_t1_alloc_order();
+    test_t2_release_reuse();
+    test_t3_reprepare_reuses();
+    test_t4_exhaustion();
+    test_t5_high_water_mark();
+    test_t6_stmt_free_releases();
+
+    const char *db2host = getenv("DB2_TEST_HOST");
+    if (db2host) {
+        int port = 50000;
+        const char *penv = getenv("DB2_TEST_PORT");
+        if (penv) port = atoi(penv);
+        const char *db  = getenv("DB2_TEST_DB");   if (!db)  db  = "SAMPLE";
+        const char *uid = getenv("DB2_TEST_USER"); if (!uid) uid = "db2inst1";
+        const char *pwd = getenv("DB2_TEST_PASS"); if (!pwd) pwd = "";
+        run_live_tests(db2host, port, db, uid, pwd);
+    } else {
+        printf("\n(Live DB2 tests SKIPPED: set DB2_TEST_HOST to enable)\n");
+        live_skipped += 5;
+    }
+
+    if (live_skipped) {
+        printf("\n(Live DB2 tests skipped: %d)\n", live_skipped);
+    }
+
+    print_results("p19_sections");
+    return 0;
+}
