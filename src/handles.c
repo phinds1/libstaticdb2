@@ -53,5 +53,6 @@ void sdb2_stmt_free(sdb2_stmt_t *stmt) {
     stmt->param_bindings = NULL;
     free(stmt->prepared_sql);
     stmt->prepared_sql = NULL;
+    free(stmt->pending_col_names);
     free(stmt);
 }

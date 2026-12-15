@@ -1,0 +1,130 @@
+/* Phase 23 — a server that goes away, as seen while DB2 restarts
+ *
+ * Found by restarting DB2 under the 8-thread load test: while DB2 was starting it accepted the TCP connection
+ * and closed it, and the application saw "42000: recv EXCSATRD: -7" - an SQLSTATE that says "syntax error"
+ * and a code (-7, SDB2_NEED_MORE) that says "buffer incomplete" for what was a refused connection.
+ *
+ *   T1. a clean end-of-file on a blocking read is a failed connection (SDB2_ERR_NET), not "need more data"
+ *       (a blocking read that returned NEED_MORE could never be told from a short read).  The non-blocking
+ *       read still returns NEED_MORE for "nothing yet" (p14 T4).
+ *   T2. connecting to a server that accepts and hangs up fails with SQLSTATE 08001 and a message that says so
+ *   T3. connecting to a port nobody listens on fails with SQLSTATE 08001
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "net.h"
+#include "staticdb2/sdb2.h"
+#include "staticdb2/sql.h"
+#include "asserts.h"
+
+static void test_t1_eof(void) {
+    printf("  T1: end of file on a blocking read is an error\n");
+    int sv[2];
+    uint8_t b[16];
+    size_t got = 99;
+    assert_int_equals("socketpair", socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    close(sv[1]);
+    assert_int_equals("net_recv_some at EOF", net_recv_some(sv[0], b, sizeof b, &got), SDB2_ERR_NET);
+    close(sv[0]);
+}
+
+/* listening socket on an ephemeral loopback port; *port is set */
+static int listen_local(int *port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a;
+    socklen_t len = sizeof a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 4) < 0 ||
+        getsockname(fd, (struct sockaddr *)&a, &len) < 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    *port = ntohs(a.sin_port);
+    return fd;
+}
+
+static SQLRETURN connect_to(int port, SQLHDBC *dbc_out, SQLHENV *env_out) {
+    char conn[128];
+    SQLHENV env = SQL_NULL_HANDLE;
+    SQLHDBC dbc = SQL_NULL_HANDLE;
+    SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env);
+    SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION, (SQLPOINTER)(intptr_t)SQL_OV_ODBC3, 0);
+    SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc);
+    snprintf(conn, sizeof conn, "HOSTNAME=127.0.0.1;PORT=%d;DATABASE=TESTDB;UID=u;PWD=p", port);
+    *dbc_out = dbc;
+    *env_out = env;
+    return SQLDriverConnect(dbc, NULL, (SQLCHAR *)conn, SQL_NTS, NULL, 0, NULL, SQL_DRIVER_NOPROMPT);
+}
+
+static void check_08001(const char *what, SQLHDBC dbc, const char *must_say) {
+    SQLCHAR st[8] = "?????", msg[256] = "";
+    SQLINTEGER native = 0;
+    SQLSMALLINT len = 0;
+    char name[96];
+    assert_int_equals("diagnostics present", SQLGetDiagRec(SQL_HANDLE_DBC, dbc, 1, st, &native, msg, sizeof msg, &len), SQL_SUCCESS);
+    snprintf(name, sizeof name, "%s: SQLSTATE 08001", what);
+    assert_string_equals(name, (char *)st, "08001");
+    snprintf(name, sizeof name, "%s: message says '%s'", what, must_say);
+    assert(name, strstr((char *)msg, must_say) != NULL);
+    snprintf(name, sizeof name, "%s: no bare return code in the message", what);
+    assert(name, strstr((char *)msg, ": -7") == NULL);
+}
+
+static void test_t2_server_hangs_up(void) {
+    printf("  T2: server accepts and hangs up\n");
+    int port = 0;
+    int lfd = listen_local(&port);
+    assert("listening", lfd >= 0);
+    if (lfd < 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {                     /* the "restarting DB2": accept, then close at once */
+        int c = accept(lfd, NULL, NULL);
+        if (c >= 0) close(c);
+        _exit(0);
+    }
+    SQLHDBC dbc;
+    SQLHENV env;
+    assert_int_equals("connect fails", connect_to(port, &dbc, &env), SQL_ERROR);
+    check_08001("hang up", dbc, "closed");
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    SQLFreeHandle(SQL_HANDLE_ENV, env);
+    waitpid(pid, NULL, 0);
+    close(lfd);
+}
+
+static void test_t3_nobody_listening(void) {
+    printf("  T3: nothing listens on the port\n");
+    int port = 0;
+    int lfd = listen_local(&port);
+    assert("listening", lfd >= 0);
+    if (lfd < 0) return;
+    close(lfd);                         /* the port is now free */
+    SQLHDBC dbc;
+    SQLHENV env;
+    assert_int_equals("connect fails", connect_to(port, &dbc, &env), SQL_ERROR);
+    check_08001("refused", dbc, "failed");
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    SQLFreeHandle(SQL_HANDLE_ENV, env);
+}
+
+int main(void) {
+    printf("--- Connection failures ---\n");
+    test_t1_eof();
+    test_t2_server_hangs_up();
+    test_t3_nobody_listening();
+    print_results("p23_connect");
+    return 0;
+}

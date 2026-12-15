@@ -40,6 +40,13 @@
  */
 #define DRDA_PKG_MAX_SECTIONS 65
 
+/*
+ * Longest SQL text one request can carry.  The text travels in one DSS whose 15-bit length (header 6 + SQLSTT DDM
+ * header 4 + NOCM/NOCS indicators 2 + text length 4 + the text) may not exceed 32767; DSS continuation is not
+ * implemented.  Longer statements are refused with SQLCODE -101 / SQLSTATE 54001 before anything is sent.
+ */
+#define DRDA_SQL_MAX 32751
+
 typedef struct drda_conn {
     int      fd;            /* socket file descriptor, or -1 if closed */
     buf_t    send_buf;      /* request build buffer */
@@ -67,6 +74,7 @@ typedef struct drda_conn {
     /* Last diagnostic: human-readable message + sqlcode */
     char diag_msg[DRDA_DIAG_MSG_LEN];
     int  diag_sqlcode;
+    char diag_sqlstate[6];      /* SQLSTATE the server sent with diag_sqlcode, "" = none */
 
     /*
      * Section allocation pool for prepared statements (PKGNAMCSN section).

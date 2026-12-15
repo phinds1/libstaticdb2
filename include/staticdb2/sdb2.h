@@ -79,7 +79,8 @@ typedef struct {
         double   f64;    /* SDB2_C_FLOAT64 */
         struct {
             char data[SDB2_VALUE_STR_MAX];
-            int  len;
+            int  len;       /* bytes stored in data (capped at SDB2_VALUE_STR_MAX) */
+            int  total;     /* real length of the value on the server; > len when it was cut */
         } str;           /* CHAR, VARCHAR, DATE, TIME, TIMESTAMP, DECIMAL, BINARY, VARBINARY */
     } v;
 } sdb2_value_t;

@@ -1,0 +1,447 @@
+/* Phase 22 — robustness found by the 4-thread load test
+ *
+ *   T1. Writing to a connection the server has closed fails with SDB2_ERR_NET.  It must NOT raise SIGPIPE:
+ *       the default action of SIGPIPE ends the whole application, and a library must never do that.
+ *   T2. A statement handle is small.  It used to hold 1024 x 128 byte column names inline (128 kB),
+ *       calloc'ed and zeroed for every statement, which is 6 GB of allocation in a minute of lock traffic.
+ *   T3. Column names taken from the SELECT list are still applied: allocated on demand, replaced when the
+ *       handle is prepared again, and not kept for statements that are not a SELECT.
+ *   T4. The DRDA correlation id is 16 bits and the connection used to count up to 65535 and wrap to 0.
+ *       After about 32767 requests on one connection (a minute of lock traffic) DB2 dropped the connection.
+ *       The id now cycles 1..32767.
+ *   T6. A statement longer than one DSS can carry (DRDA_SQL_MAX, 32751 bytes) is refused with SQLCODE -101 /
+ *       SQLSTATE 54001 before anything is sent.  It used to write a corrupt request (DDM and DSS length fields are 15
+ *       bits) after which DB2 dropped the connection.  The next statement must work and start with a clean buffer.
+ *   T5. A send or receive failure is reported as SQLSTATE 08S01 with a message ("communication link failure"),
+ *       so callers can tell a dead connection from an SQL error and reconnect.  It used to be
+ *       "no diagnostics", and a stale SQL error from an earlier statement could be reported instead.
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "buf.h"
+#include "ccsid.h"
+#include "dss.h"
+#include "drda.h"
+#include "fdoca.h"
+#include "handles.h"
+#include "net.h"
+#include "staticdb2/sdb2.h"
+#include "staticdb2/sql.h"
+#include "asserts.h"
+
+/* ---- T1 ---- */
+
+static volatile sig_atomic_t sigpipe_seen;
+static void on_sigpipe(int sig) { (void)sig; sigpipe_seen = 1; }
+
+static void test_t1_no_sigpipe(void) {
+    printf("  T1: send to a closed connection fails without SIGPIPE\n");
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sigpipe;
+    sigaction(SIGPIPE, &sa, &old);
+
+    int sv[2];
+    assert_int_equals("socketpair", socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    close(sv[1]);                                   /* the "server" hangs up */
+    uint8_t data[64] = {0};
+
+    sigpipe_seen = 0;
+    assert_int_equals("net_send_all fails", net_send_all(sv[0], data, sizeof data), SDB2_ERR_NET);
+    assert_int_equals("net_send_all: no SIGPIPE", (int)sigpipe_seen, 0);
+
+    sigpipe_seen = 0;
+    int rc = net_nb_send((void *)(intptr_t)sv[0], data, sizeof data);
+    assert("net_nb_send fails", rc == SDB2_ERR_NET);
+    assert_int_equals("net_nb_send: no SIGPIPE", (int)sigpipe_seen, 0);
+
+    close(sv[0]);
+    sigaction(SIGPIPE, &old, NULL);
+}
+
+/* ---- T2 / T3: statement handle, scripted prepare reply ---- */
+
+static uint8_t script[512];
+static size_t script_len, script_pos;
+
+static int send_fails;
+static uint16_t sent_corr[32];
+static int n_sent;
+
+static size_t last_send_len;    /* size of the most recent request */
+static int bad_header;      /* requests that did not start with a DSS header */
+
+static int mock_send(void *ctx, const uint8_t *data, size_t len) {
+    (void)ctx;
+    if (send_fails) return SDB2_ERR_NET;
+    last_send_len = len;
+    if (len < 6 || data[2] != DSS_MAGIC) bad_header++;
+    if (len >= 6 && n_sent < 32) sent_corr[n_sent++] = (uint16_t)((data[4] << 8) | data[5]);   /* first DSS of the request */
+    return SDB2_OK;
+}
+
+static int mock_recv(void *ctx, uint8_t *buf, size_t len, size_t *nread) {
+    (void)ctx;
+    size_t avail = script_len - script_pos;
+    if (avail == 0) return SDB2_ERR_NET;
+    size_t n = len < avail ? len : avail;
+    memcpy(buf, script + script_pos, n);
+    script_pos += n;
+    *nread = n;
+    return SDB2_OK;
+}
+
+/* reply to PRPSQLSTT: one DSS holding an SQLCARD with no SQLCA (success) */
+static void script_prepare_ok(void) {
+    static const uint8_t ok[] = {0x00, 0x0B, DSS_MAGIC, DSS_FMT_RPYDSS, 0x00, 0x01, 0x00, 0x05, 0x24, 0x08, 0xFF};
+    memcpy(script, ok, sizeof ok);
+    script_len = sizeof ok;
+    script_pos = 0;
+}
+
+static void test_t2_t3_statement(void) {
+    printf("  T2: statement handle is small\n");
+    assert("sizeof(sdb2_stmt_t) under 4 kB", sizeof(sdb2_stmt_t) < 4096);
+
+    printf("  T3: column names from the SELECT list\n");
+    drda_conn_t *conn = calloc(1, sizeof *conn);
+    buf_init(&conn->send_buf, 4096);
+    buf_init(&conn->recv_buf, 4096);
+    conn->fd = -1;
+    conn->io_send = mock_send;
+    conn->io_recv = mock_recv;
+    (void)ccsid_utf8_to_wire(CCSID_EBCDIC, (const uint8_t *)"TESTDB", 6, conn->rdbnam_ebcdic, 18);
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+    sdb2_stmt_t *s = sdb2_stmt_alloc(dbc);
+
+    script_prepare_ok();
+    assert_int_equals("prepare select", drda_prepare(s, "SELECT a, t.b AS bee, count(*) c FROM x t"), SDB2_OK);
+    assert_int_equals("three names", s->pending_ncols, 3);
+    assert_string_equals("name 1", s->pending_col_names[0], "A");
+    assert_string_equals("name 2", s->pending_col_names[1], "BEE");
+    assert_string_equals("name 3", s->pending_col_names[2], "C");
+
+    script_prepare_ok();
+    assert_int_equals("prepare another select on the same handle", drda_prepare(s, "SELECT z FROM y"), SDB2_OK);
+    assert_int_equals("one name", s->pending_ncols, 1);
+    assert_string_equals("replaced", s->pending_col_names[0], "Z");
+
+    script_prepare_ok();
+    assert_int_equals("expression without a usable name", drda_prepare(s, "SELECT 1, a FROM y"), SDB2_OK);
+    assert_int_equals("two entries", s->pending_ncols, 2);
+    assert_string_equals("unnamed stays empty, not stale", s->pending_col_names[0], "1");
+    assert_string_equals("second", s->pending_col_names[1], "A");
+
+    script_prepare_ok();
+    assert_int_equals("prepare a non select", drda_prepare(s, "DELETE FROM y WHERE k = ?"), SDB2_OK);
+    assert_int_equals("no names", s->pending_ncols, 0);
+
+    sdb2_stmt_free(s);
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    buf_free(&conn->send_buf);
+    buf_free(&conn->recv_buf);
+    free(conn);
+}
+
+/* ---- T4: correlation ids ---- */
+
+static void test_t4_corr_id_wraps(void) {
+    printf("  T4: correlation id stays in 1..32767 and wraps\n");
+    drda_conn_t *conn = calloc(1, sizeof *conn);
+    buf_init(&conn->send_buf, 4096);
+    buf_init(&conn->recv_buf, 4096);
+    conn->fd = -1;
+    conn->io_send = mock_send;
+    conn->io_recv = mock_recv;
+    conn->autocommit = 0;
+    (void)ccsid_utf8_to_wire(CCSID_EBCDIC, (const uint8_t *)"TESTDB", 6, conn->rdbnam_ebcdic, 18);
+    conn->corr_id = 32766;
+    n_sent = 0;
+    send_fails = 0;
+    for (int i = 0; i < 5; i++) {
+        int32_t rows = 0;
+        script_prepare_ok();
+        assert_int_equals("exec_immediate ok", drda_exec_immediate(conn, "DELETE FROM x", &rows), SDB2_OK);
+    }
+    assert_int_equals("five requests sent", n_sent, 5);
+    assert_int_equals("32767 is the last id", (int)sent_corr[0], 32767);
+    assert_int_equals("then back to 1", (int)sent_corr[1], 1);
+    assert_int_equals("2", (int)sent_corr[2], 2);
+    assert_int_equals("3", (int)sent_corr[3], 3);
+    assert_int_equals("4", (int)sent_corr[4], 4);
+    buf_free(&conn->send_buf);
+    buf_free(&conn->recv_buf);
+    free(conn);
+}
+
+/* ---- T5: a lost connection is reported as one ---- */
+
+static void test_t5_link_failure_diag(void) {
+    printf("  T5: send failure gives SQLSTATE 08S01 and a message, not 'no diagnostics'\n");
+    drda_conn_t *conn = calloc(1, sizeof *conn);
+    buf_init(&conn->send_buf, 4096);
+    buf_init(&conn->recv_buf, 4096);
+    conn->fd = -1;
+    conn->io_send = mock_send;
+    conn->io_recv = mock_recv;
+    conn->autocommit = 1;
+    (void)ccsid_utf8_to_wire(CCSID_EBCDIC, (const uint8_t *)"TESTDB", 6, conn->rdbnam_ebcdic, 18);
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+    sdb2_stmt_t *stmt;
+    SQLAllocHandle(SQL_HANDLE_STMT, dbc, (SQLHANDLE *)&stmt);
+
+    /* an earlier SQL error is still recorded on the connection: it must not be mistaken for this failure */
+    conn->diag_sqlcode = -803;
+    snprintf(conn->diag_msg, sizeof conn->diag_msg, "SQLCARD: SQLCODE=-803 SQLSTATE=23505");
+    snprintf(conn->diag_sqlstate, sizeof conn->diag_sqlstate, "23505");
+
+    send_fails = 0;
+    script_prepare_ok();
+    assert_int_equals("SQLPrepare", SQLPrepare(stmt, (SQLCHAR *)"DELETE FROM x WHERE k = 1", SQL_NTS), SQL_SUCCESS);
+    send_fails = 1;                                  /* the server has hung up */
+    assert_int_equals("SQLExecute fails", SQLExecute(stmt), SQL_ERROR);
+    SQLCHAR state[8] = "?????", msg[200];
+    SQLINTEGER native = 99;
+    SQLSMALLINT len = 0;
+    assert_int_equals("diagnostics present", SQLGetDiagRec(SQL_HANDLE_STMT, stmt, 1, state, &native, msg, sizeof msg, &len), SQL_SUCCESS);
+    assert_string_equals("SQLSTATE", (char *)state, "08S01");
+    assert("message says what happened", strstr((char *)msg, "connection") != NULL);
+    assert("not the old SQL error", strstr((char *)msg, "-803") == NULL);
+
+    send_fails = 0;
+    SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    buf_free(&conn->send_buf);
+    buf_free(&conn->recv_buf);
+    free(conn);
+}
+
+/* ---- T6: statement too long for one DSS ---- */
+
+static char *sql_of_len(size_t n) {
+    char *q = malloc(n + 1);
+    memset(q, ' ', n);
+    memcpy(q, "SELECT 1 FROM SYSIBM.SYSDUMMY1", 30);
+    q[n] = '\0';
+    return q;
+}
+
+static void test_t6_statement_too_long(void) {
+    printf("  T6: statement longer than one DSS\n");
+    drda_conn_t *conn = calloc(1, sizeof *conn);
+    buf_init(&conn->send_buf, 4096);
+    buf_init(&conn->recv_buf, 4096);
+    conn->fd = -1;
+    conn->io_send = mock_send;
+    conn->io_recv = mock_recv;
+    conn->autocommit = 0;
+    (void)ccsid_utf8_to_wire(CCSID_EBCDIC, (const uint8_t *)"TESTDB", 6, conn->rdbnam_ebcdic, 18);
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+    sdb2_stmt_t *s = sdb2_stmt_alloc(dbc);
+    int32_t rows = 0;
+    send_fails = 0;
+    bad_header = 0;
+    n_sent = 0;
+
+    char *fits = sql_of_len(DRDA_SQL_MAX);
+    char *toolong = sql_of_len(DRDA_SQL_MAX + 1);
+    char *huge = sql_of_len(70000);
+
+    script_prepare_ok();
+    assert_int_equals("prepare of exactly DRDA_SQL_MAX bytes is sent", drda_prepare(s, fits), SDB2_OK);
+    assert_int_equals("it was sent", n_sent, 1);
+
+    n_sent = 0;
+    assert_int_equals("prepare of one byte more is refused", drda_prepare(s, toolong), SDB2_ERR_SQL);
+    assert_int_equals("nothing sent", n_sent, 0);
+    assert_int_equals("SQLCODE -101", conn->diag_sqlcode, -101);
+    assert_string_equals("SQLSTATE 54001", conn->diag_sqlstate, "54001");
+    assert("message says too long", strstr(conn->diag_msg, "too long") != NULL);
+
+    assert_int_equals("exec_immediate of 70 kB is refused", drda_exec_immediate(conn, huge, &rows), SDB2_ERR_SQL);
+    assert_int_equals("still nothing sent", n_sent, 0);
+    assert_string_equals("SQLSTATE 54001", conn->diag_sqlstate, "54001");
+
+    /* through ODBC the application sees the same */
+    SQLHSTMT h;
+    SQLAllocHandle(SQL_HANDLE_STMT, dbc, &h);
+    assert_int_equals("SQLExecDirect fails", SQLExecDirect(h, (SQLCHAR *)huge, SQL_NTS), SQL_ERROR);
+    SQLCHAR st[8] = "?????", msg[200];
+    SQLINTEGER native = 0;
+    SQLSMALLINT len = 0;
+    assert_int_equals("diagnostics", SQLGetDiagRec(SQL_HANDLE_STMT, h, 1, st, &native, msg, sizeof msg, &len), SQL_SUCCESS);
+    assert_string_equals("ODBC SQLSTATE", (char *)st, "54001");
+    assert_int_equals("ODBC native error", (int)native, -101);
+    SQLFreeHandle(SQL_HANDLE_STMT, h);
+
+    /* the connection is untouched: the next statement is a clean request */
+    script_prepare_ok();
+    assert_int_equals("next exec_immediate works", drda_exec_immediate(conn, "DELETE FROM x", &rows), SDB2_OK);
+    assert_int_equals("it was sent", n_sent, 1);
+    assert_int_equals("every request started with a DSS header", bad_header, 0);
+
+    free(fits);
+    free(toolong);
+    free(huge);
+    sdb2_stmt_free(s);
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    buf_free(&conn->send_buf);
+    buf_free(&conn->recv_buf);
+    free(conn);
+}
+
+/* ---- T7: long string parameters are sent whole ---- */
+
+static size_t request_size_for_string(sdb2_dbc_t *dbc, const char *val, size_t vlen) {
+    SQLHSTMT h;
+    SQLLEN ind = (SQLLEN)vlen;
+    SQLAllocHandle(SQL_HANDLE_STMT, dbc, &h);
+    script_prepare_ok();
+    SQLPrepare(h, (SQLCHAR *)"INSERT INTO t (v) VALUES (?)", SQL_NTS);
+    SQLBindParameter(h, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, vlen, 0, (SQLPOINTER)val, (SQLLEN)vlen + 1, &ind);
+    script_prepare_ok();
+    last_send_len = 0;
+    SQLExecute(h);
+    SQLFreeHandle(SQL_HANDLE_STMT, h);
+    return last_send_len;
+}
+
+static void test_t7_long_string_parameter(void) {
+    printf("  T7: string parameters longer than 508 bytes are not cut\n");
+    drda_conn_t *conn = calloc(1, sizeof *conn);
+    buf_init(&conn->send_buf, 4096);
+    buf_init(&conn->recv_buf, 4096);
+    conn->fd = -1;
+    conn->io_send = mock_send;
+    conn->io_recv = mock_recv;
+    (void)ccsid_utf8_to_wire(CCSID_EBCDIC, (const uint8_t *)"TESTDB", 6, conn->rdbnam_ebcdic, 18);
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+    send_fails = 0;
+    n_sent = 0;
+
+    char *a = malloc(4001), *q = malloc(2001);
+    memset(a, 'a', 4000); a[4000] = '\0';
+    memset(q, '\'', 2000); q[2000] = '\0';
+
+    size_t base = request_size_for_string(dbc, a, 100);
+    assert("a 100 byte value was sent", base > 100);
+    assert_int_equals("500 bytes: 400 more than 100", (int)request_size_for_string(dbc, a, 500) - (int)base, 400);
+    assert_int_equals("1000 bytes: 900 more than 100", (int)request_size_for_string(dbc, a, 1000) - (int)base, 900);
+    assert_int_equals("4000 bytes: 3900 more than 100", (int)request_size_for_string(dbc, a, 4000) - (int)base, 3900);
+    size_t q1 = request_size_for_string(dbc, q, 1);
+    assert_int_equals("2000 quotes: each doubled, 3998 more than 1 quote", (int)request_size_for_string(dbc, q, 2000) - (int)q1, 3998);
+
+    /* binary parameter: the hex literal needs BX' + 2n + ' + NUL; run under valgrind to see an overrun */
+    {
+        uint8_t *bin = malloc(15000);
+        memset(bin, 0xAB, 15000);
+        SQLHSTMT h;
+        SQLLEN ind = 15000;
+        SQLAllocHandle(SQL_HANDLE_STMT, dbc, &h);
+        script_prepare_ok();
+        SQLPrepare(h, (SQLCHAR *)"UPDATE t SET b = b || ?", SQL_NTS);
+        SQLBindParameter(h, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_VARBINARY, 15000, 0, bin, 15000, &ind);
+        script_prepare_ok();
+        last_send_len = 0;
+        SQLExecute(h);
+        assert("15000 byte binary parameter sent whole", last_send_len > 30000);
+        SQLFreeHandle(SQL_HANDLE_STMT, h);
+        free(bin);
+    }
+
+    free(a);
+    free(q);
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    buf_free(&conn->send_buf);
+    buf_free(&conn->recv_buf);
+    free(conn);
+}
+
+/* ---- T8: a block that ends one byte into a row ---- */
+
+static void test_t8_row_split_after_one_byte(void) {
+    printf("  T8: a row cut off after its first byte is not served from stale bytes\n");
+    drda_conn_t *conn = calloc(1, sizeof *conn);
+    buf_init(&conn->send_buf, 4096);
+    buf_init(&conn->recv_buf, 4096);
+    conn->fd = -1;
+    conn->io_send = mock_send;
+    conn->io_recv = mock_recv;
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+    sdb2_stmt_t *s = sdb2_stmt_alloc(dbc);
+
+    s->cols.cols = calloc(1, sizeof(fdoca_col_t));
+    s->cols.ncols = 1;
+    s->cols.cols[0].sdb2_type = SDB2_C_INT32;
+    s->cols.cols[0].length = 4;
+    s->cols.cols[0].nullable = 0;
+    s->row_buf = malloc(64);
+    s->row_buf_cap = 64;
+    memset(s->row_buf, 0x7E, 64);          /* stale bytes beyond the data */
+    s->row_buf[0] = 0xFF;                  /* SQLCA indicator: the block ends here, the rest is in the next block */
+    s->row_buf_used = 1;
+    s->row_pos = 0;
+    s->eof = true;                         /* nothing more will come */
+    s->cursor_open = false;
+
+    const uint8_t *row = NULL;
+    size_t row_len = 0;
+    int rc = drda_fetch(s, &row, &row_len);
+    assert_int_equals("1 byte of a row is not a row", rc, SDB2_ERR_NODATA);
+
+    /* two bytes: indicators only, still no column data */
+    s->row_buf[0] = 0xFF;
+    s->row_buf[1] = 0x00;
+    s->row_buf_used = 2;
+    s->row_pos = 0;
+    rc = drda_fetch(s, &row, &row_len);
+    assert_int_equals("2 bytes of a row is not a row", rc, SDB2_ERR_NODATA);
+
+    sdb2_stmt_free(s);
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    buf_free(&conn->send_buf);
+    buf_free(&conn->recv_buf);
+    free(conn);
+}
+
+int main(void) {
+    printf("--- Robustness ---\n");
+    test_t1_no_sigpipe();
+    test_t2_t3_statement();
+    test_t4_corr_id_wraps();
+    test_t5_link_failure_diag();
+    test_t6_statement_too_long();
+    test_t7_long_string_parameter();
+    test_t8_row_split_after_one_byte();
+    print_results("p22_robustness");
+    return 0;
+}

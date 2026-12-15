@@ -20,8 +20,11 @@ all: lib db2delta
 
 lib: $(TARGET)/libstaticdb2.a
 
+# Consumers link ./libstaticdb2.a (see README).  Refresh it with every build so it can never be an old copy:
+# a stale archive without the section-pool fix made every connection fail after 64 statements.
 $(TARGET)/libstaticdb2.a: $(LIB_OBJ) | $(TARGET)
 	$(AR) $(ARFLAGS) $@ $^
+	cp $@ libstaticdb2.a
 
 $(TARGET)/obj/%.o: src/%.c | $(TARGET)/obj
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -50,6 +53,10 @@ test: lib
 	$(SNIPRUN) test/p14_async.c.snip
 	$(SNIPRUN) test/p15_hard.c.snip
 	$(SNIPRUN) test/p19_sections.c.snip
+	$(SNIPRUN) test/p20_errors.c.snip
+	$(SNIPRUN) test/p21_sqlstate.c.snip
+	$(SNIPRUN) test/p22_robustness.c.snip
+	$(SNIPRUN) test/p23_connect.c.snip
 # p16 (integration) skipped in unit test run — needs DB2_TEST_HOST
 # Run via: local-integration/tests/run-integration.sh
 

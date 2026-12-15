@@ -16,7 +16,7 @@ It is based on the ODBC spec and the wire protocol is an open standard (DRDA).
 
 ```sh
 # requires musl-gcc (e.g. apk add musl-dev gcc on Alpine)
-make lib          # → libstaticdb2.a
+make lib          # → target/libstaticdb2.a, copied to ./libstaticdb2.a (the file consumers link)
 make test         # run all snip fixture tests (no live DB2 required)
 ```
 
@@ -154,6 +154,34 @@ make test
 | DB2_TEST_USER   | db2inst1    | User for authentication         |
 | DB2_TEST_PASS   | db2inst1    | Password (USRIDPWD clear-text)  |
 | SDB2_QRYBLKSZ   | (default)   | Override query block size (bytes; e.g. 512 forces CNTQRY) |
+
+## Errors and connection failures
+
+**SQL errors.** When DB2 rejects a statement, `SQLGetDiagRec` returns the SQLSTATE the server sent, the SQLCODE as the native error, and a message
+such as `SQLCARD: SQLCODE=-803 SQLSTATE=23505`. If the server sent no SQLSTATE one is derived from the SQLCODE with a table of documented DB2 LUW pairs
+(`sqlcode_states` in `src/api.c`); an SQLCODE not in the table gets `42000` (error) or `01000` (warning), never a guessed specific state.
+The reply is always read to its end, so the connection is ready for the next statement after an error.
+
+**Connection failures.** A send or receive failure, or a protocol error, is reported as SQLSTATE `08S01` ("communication link failure") with a message and no
+SQLCODE. A failed `SQLDriverConnect`/`SQLConnect` (refused, or the server accepted and hung up, as DB2 does while it is starting) is `08001`.
+Applications can treat any SQLSTATE starting `08` as "this connection is unusable: close it and connect again". The library never reconnects by itself.
+Writing to a connection the server has closed returns an error; it does not raise `SIGPIPE` (`MSG_NOSIGNAL`).
+
+**Limits.**
+- One connection is for one thread at a time. Use a connection per thread.
+- A connection has 64 statement sections: at most 64 statement handles can be prepared at once. A section is returned when its handle is freed
+  (`SQLFreeHandle`), so free handles after use. The 65th simultaneous handle fails with "No free DRDA section".
+- An SQL statement can be at most 32751 bytes (`DRDA_SQL_MAX`): it travels in one DSS and continuation is not implemented. A longer one is refused before
+  anything is sent, with SQLCODE -101 and SQLSTATE `54001`, and the connection stays usable. Use fewer literals (a table or fewer `IN` values) for bigger statements.
+- DRDA correlation ids cycle 1..32767; after about 32,000 requests on one connection they wrap, which DB2 accepts.
+- A statement handle is small (under 4 kB); allocate and free one per statement, as ODBC code normally does.
+
+## Load and stability testing
+
+The scheduler project has a load tool that uses this library from N threads against a real DB2 table, then goes quiet to prove no DB2 lock is held:
+`czh-scheduler/test/perf/db2-load.sh` (see its README, "DB2 load and stability test"). It runs clean under valgrind. It found the SIGPIPE, correlation id,
+link failure diagnostics and statement size problems, whose tests are `test/p20_errors`, `p21_sqlstate` and `p22_robustness`.
+When a consumer links an older `libstaticdb2.a`, those problems come back: rebuild with `make lib`, which refreshes `./libstaticdb2.a`.
 
 ## Supported Data Types
 

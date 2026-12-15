@@ -498,14 +498,16 @@ static void test_blob_clob_wire_size(void) {
     uint8_t empty_ind[] = { 0x00, 0x00, 0x00, 0x00 };
     CHECK(fdoca_col_wire_size(&blob, empty_ind, sizeof empty_ind) == 4);
 
-    uint8_t ext_ind[] = { 0x80, 0x00, 0x00, 0x04, 0x00, 0x00, 0x10, 0x00 };
-    CHECK(fdoca_col_wire_size(&blob, ext_ind, sizeof ext_ind) == 8);
+    /* A LOB field is always exactly a 4-byte big-endian value length, the data is in EXTDTA
+     * (ai-output/lob-wire-behavior.md Q4).  Bytes after it belong to the next column. */
+    uint8_t ext_ind[] = { 0x00, 0x00, 0x10, 0x00, 0xAA, 0xBB, 0xCC, 0xDD };
+    CHECK(fdoca_col_wire_size(&blob, ext_ind, sizeof ext_ind) == 4);
 
     fdoca_col_t clob_sbcs = make_col(0xCA, 4, 0, 0, 1208);
     CHECK(fdoca_col_wire_size(&clob_sbcs, empty_ind, sizeof empty_ind) == 4);
-    CHECK(fdoca_col_wire_size(&clob_sbcs, ext_ind, sizeof ext_ind) == 8);
+    CHECK(fdoca_col_wire_size(&clob_sbcs, ext_ind, sizeof ext_ind) == 4);
 
-    uint8_t short_buf[] = { 0x80 };
+    uint8_t short_buf[] = { 0x00, 0x00, 0x10 };      /* fewer than the 4 length bytes */
     CHECK(fdoca_col_wire_size(&blob, short_buf, sizeof short_buf) == 0);
 }
 

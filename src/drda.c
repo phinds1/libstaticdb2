@@ -110,6 +110,16 @@ int drda_flush(drda_conn_t *conn) {
     return r;
 }
 
+/* Words for a failed connect step, so the message says what happened and not just a return code. */
+static const char *drda_rc_text(int r) {
+    switch (r) {
+    case SDB2_ERR_NET:   return "connection closed or failed";
+    case SDB2_ERR_PROTO: return "unexpected reply";
+    case SDB2_NEED_MORE: return "incomplete reply";
+    default:             return "error";
+    }
+}
+
 int drda_recv_n(drda_conn_t *conn, size_t n) {
     int r = buf_ensure(&conn->recv_buf, n);
     if (r) return r;
@@ -123,6 +133,15 @@ int drda_recv_n(drda_conn_t *conn, size_t n) {
         n -= got;
     }
     return SDB2_OK;
+}
+
+/*
+ * Next correlation id.  A DRDA correlation id is 1..32767 and may be reused once its request is answered; the
+ * connection used to count to 65535 and wrap to 0, and DB2 dropped the connection after about 32767 requests.
+ */
+static uint16_t drda_next_corr(drda_conn_t *conn) {
+    conn->corr_id = (conn->corr_id >= 0x7FFF) ? 1 : (uint16_t)(conn->corr_id + 1);
+    return conn->corr_id;
 }
 
 int drda_recv_dss(drda_conn_t *conn) {
@@ -183,7 +202,7 @@ static int put_rdbnam(buf_t *b, const char *db) {
 /* ---- Build EXCSAT command (chained; same corrId as ACCSEC) ---- */
 static int build_excsat(drda_conn_t *conn) {
     buf_t *b = &conn->send_buf;
-    uint16_t cid = ++conn->corr_id;
+    uint16_t cid = drda_next_corr(conn);
 
     /* EXCSAT is chained to ACCSEC with the SAME correlation ID (same_id=1). */
     int r = dss_begin_rqsdss(b, cid, 1, 1); if (r) return r;
@@ -241,7 +260,7 @@ static int build_secchk(drda_conn_t *conn,
                         const char *user,
                         const char *pass) {
     buf_t *b = &conn->send_buf;
-    uint16_t cid = ++conn->corr_id;
+    uint16_t cid = drda_next_corr(conn);
 
     int r = dss_begin_rqsdss(b, cid, 0, 0); if (r) return r;
 
@@ -258,7 +277,7 @@ static int build_secchk(drda_conn_t *conn,
 /* ---- Build ACCRDB command ---- */
 static int build_accrdb(drda_conn_t *conn, const char *db) {
     buf_t *b = &conn->send_buf;
-    uint16_t cid = ++conn->corr_id;
+    uint16_t cid = drda_next_corr(conn);
 
     int r = dss_begin_rqsdss(b, cid, 0, 0); if (r) return r;
 
@@ -522,7 +541,7 @@ drda_conn_t *drda_connect(const char *host, int port,
      *   - chain=0: server accepted ACCSEC silently; ACCSECRD is omitted (DB2 11.5+)
      */
     r = drda_recv_dss(conn);
-    if (r) { snprintf(conn->diag_msg, sizeof(conn->diag_msg), "recv EXCSATRD: %d", r); goto fail; }
+    if (r) { snprintf(conn->diag_msg, sizeof(conn->diag_msg), "recv EXCSATRD: %s (rc=%d)", drda_rc_text(r), r); goto fail; }
     /* Peek chain bit from raw DSS header byte 3 before parse consumes it */
     int excsatrd_chained = (conn->recv_buf.limit >= 4) &&
                            (conn->recv_buf.data[3] & DSS_CHAIN) != 0;
@@ -532,7 +551,7 @@ drda_conn_t *drda_connect(const char *host, int port,
     if (excsatrd_chained) {
         /* Server is sending ACCSECRD as a chained DSS */
         r = drda_recv_dss(conn);
-        if (r) { snprintf(conn->diag_msg, sizeof(conn->diag_msg), "recv ACCSECRD: %d", r); goto fail; }
+        if (r) { snprintf(conn->diag_msg, sizeof(conn->diag_msg), "recv ACCSECRD: %s (rc=%d)", drda_rc_text(r), r); goto fail; }
         r = parse_accsecrd(conn);
         if (r) goto fail;
     }
@@ -546,7 +565,7 @@ drda_conn_t *drda_connect(const char *host, int port,
 
     /* 5. Receive SECCHKRM */
     r = drda_recv_dss(conn);
-    if (r) { snprintf(conn->diag_msg, sizeof(conn->diag_msg), "recv SECCHKRM: %d", r); goto fail; }
+    if (r) { snprintf(conn->diag_msg, sizeof(conn->diag_msg), "recv SECCHKRM: %s (rc=%d)", drda_rc_text(r), r); goto fail; }
     r = parse_secchkrm(conn);
     if (r) goto fail;
 
@@ -558,7 +577,7 @@ drda_conn_t *drda_connect(const char *host, int port,
 
     /* 7. Receive ACCRDBRM */
     r = drda_recv_dss(conn);
-    if (r) { snprintf(conn->diag_msg, sizeof(conn->diag_msg), "recv ACCRDBRM: %d", r); goto fail; }
+    if (r) { snprintf(conn->diag_msg, sizeof(conn->diag_msg), "recv ACCRDBRM: %s (rc=%d)", drda_rc_text(r), r); goto fail; }
     /* Peek chain bit before parse consumes the header */
     int accrdbrm_chained = (conn->recv_buf.limit >= 4) &&
                            (conn->recv_buf.data[3] & DSS_CHAIN) != 0;
@@ -673,6 +692,34 @@ static int build_sqlstt_objdss(drda_conn_t *conn, const char *sql);
 static int recv_dss_chain(drda_conn_t *conn);
 static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt, int parse_cols);
 
+/*
+ * A failed statement is answered with an SQLERRRM reply message followed (usually in the next, chained
+ * DSS) by the SQLCARD that carries the SQLCODE.  SQLERRRM is a collection (SVRCOD, RDBNAM...), not an SQLCA,
+ * so it is skipped and the SQLCARD is what tells the caller what went wrong.  These helpers keep that
+ * in one place: record the error, and read to the end of the chain so no reply is left on the socket.
+ */
+#define DRDA_SQLERRRM_MSG "SQLERRRM (cp=0x2213) from server, no SQLCARD followed"
+
+/* Record the SQLCODE of a parsed SQLCARD and the SQLSTATE the server sent with it (none when it is absent). */
+static void drda_set_sqlcode(drda_conn_t *conn, const sdb2_sqlca_t *ca) {
+    conn->diag_sqlcode = ca->sqlcode;
+    memcpy(conn->diag_sqlstate, ca->has_sqlca ? ca->sqlstate : "", sizeof conn->diag_sqlstate);
+}
+
+static void drda_set_sqlcard_error(drda_conn_t *conn, const sdb2_sqlca_t *ca) {
+    snprintf(conn->diag_msg, sizeof(conn->diag_msg), "SQLCARD: SQLCODE=%d SQLSTATE=%s", ca->sqlcode, ca->sqlstate);
+}
+
+/* The DSS just read has the chain bit set: read the rest of the chain and throw it away. */
+static int drda_drain_chain(drda_conn_t *conn, int chained) {
+    while (chained) {
+        int r = drda_recv_dss(conn);
+        if (r) return r;
+        chained = (conn->recv_buf.limit >= 4) && (conn->recv_buf.data[3] & DSS_CHAIN) != 0;
+    }
+    return SDB2_OK;
+}
+
 static int drda_clear_prepared_sections(drda_conn_t *conn) {
     if (conn->section_hwm < 2) return SDB2_OK;
 
@@ -692,7 +739,21 @@ static int drda_clear_prepared_sections(drda_conn_t *conn) {
     return SDB2_OK;
 }
 
+/* Refuse SQL that does not fit one DSS, before a byte of the request is built.  54001 = statement too long. */
+static int drda_check_sql_len(drda_conn_t *conn, const char *sql) {
+    size_t n = strlen(sql);
+    if (n <= DRDA_SQL_MAX) return SDB2_OK;
+    conn->diag_sqlcode = -101;
+    memcpy(conn->diag_sqlstate, "54001", 6);
+    snprintf(conn->diag_msg, sizeof(conn->diag_msg),
+             "SQL statement too long: %zu bytes, the limit is %d", n, DRDA_SQL_MAX);
+    return SDB2_ERR_SQL;
+}
+
 int drda_exec_immediate(drda_conn_t *conn, const char *sql, int32_t *row_count) {
+    int len_rc = drda_check_sql_len(conn, sql);
+    if (len_rc) return len_rc;
+
     buf_t *b = &conn->send_buf;
     int r;
 
@@ -719,7 +780,7 @@ int drda_exec_immediate(drda_conn_t *conn, const char *sql, int32_t *row_count) 
         }
     }
 
-    conn->corr_id++;
+    (void)drda_next_corr(conn);
     uint16_t cid = conn->corr_id;
 
     /* ---- DSS 1: RQSDSS chained+same_id (EXCSQLIMM DDM) ---- */
@@ -752,6 +813,7 @@ int drda_exec_immediate(drda_conn_t *conn, const char *sql, int32_t *row_count) 
     if (r) return r;
 
     /* ---- Read and parse reply DSS(es) — DB2 may chain multiple frames ---- */
+    int errrm = 0;
     for (;;) {
         r = drda_recv_dss(conn);
         if (r) return r;
@@ -773,17 +835,16 @@ int drda_exec_immediate(drda_conn_t *conn, const char *sql, int32_t *row_count) 
                 sdb2_sqlca_t ca;
                 r = sqlca_parse(rb, &ca);
                 if (r) return r;
-                conn->diag_sqlcode = ca.sqlcode;
+                drda_set_sqlcode(conn, &ca);
                 if (row_count)
                     *row_count = ca.has_caxgrp ? ca.sqlerrd[2] : 0;
                 /* Only negative SQLCODEs are errors.  Positive SQLCODEs are
                  * warnings (e.g. +100 "no data found" from a DELETE/UPDATE
                  * that affected 0 rows) — the statement completed, so fall
                  * through to the commit path like a plain success. */
-                if (ca.has_sqlca && ca.sqlcode < 0) {
-                    snprintf(conn->diag_msg, sizeof conn->diag_msg,
-                             "SQLCARD: SQLCODE=%d SQLSTATE=%s",
-                             ca.sqlcode, ca.sqlstate);
+                if ((ca.has_sqlca && ca.sqlcode < 0) || errrm) {
+                    if (ca.has_sqlca && ca.sqlcode < 0) drda_set_sqlcard_error(conn, &ca);
+                    (void)drda_drain_chain(conn, chained);
                     return SDB2_ERR_SQL;
                 }
                 /* DB2 LUW does not commit DML automatically on RDBCMTOK=TRUE;
@@ -792,13 +853,12 @@ int drda_exec_immediate(drda_conn_t *conn, const char *sql, int32_t *row_count) 
                     return drda_commit(conn);
                 return SDB2_OK;
             } else if (hdr.cp == CP_SQLERRRM) {
-                /* SQLERRRM contains a SQLCA — extract SQLCODE */
-                sdb2_sqlca_t ca;
-                r = sqlca_parse(rb, &ca);
-                if (r) return r;
-                conn->diag_sqlcode = ca.sqlcode;
+                /* a collection, not an SQLCA: the SQLCODE is in the SQLCARD that follows */
+                snprintf(conn->diag_msg, sizeof conn->diag_msg, DRDA_SQLERRRM_MSG);
                 if (row_count) *row_count = 0;
-                return SDB2_ERR_SQL;
+                errrm = 1;
+                r = ddm_skip_payload(rb, &hdr);
+                if (r) return r;
             } else {
                 /* RDBUPDRM, ENDUOWRM, or other — skip payload */
                 r = ddm_skip_payload(rb, &hdr);
@@ -809,7 +869,7 @@ int drda_exec_immediate(drda_conn_t *conn, const char *sql, int32_t *row_count) 
         if (!chained) break;
     }
 
-    return SDB2_ERR_PROTO; /* no SQLCARD found */
+    return errrm ? SDB2_ERR_SQL : SDB2_ERR_PROTO; /* no SQLCARD found */
 }
 
 /* ================================================================
@@ -863,7 +923,7 @@ static int build_sqlstt_objdss(drda_conn_t *conn, const char *sql) {
 /* Build PRPSQLSTT RQSDSS (chained; SQLSTT OBJDSS follows with same corrId). */
 static int build_prpsqlstt(drda_conn_t *conn, uint16_t section) {
     buf_t *b = &conn->send_buf;
-    conn->corr_id++;
+    (void)drda_next_corr(conn);
     int r = dss_begin_rqsdss(b, conn->corr_id, /*chained=*/1, /*same_id=*/1);
     if (r) return r;
 
@@ -885,7 +945,7 @@ static int build_opnqry(drda_conn_t *conn, uint16_t section, uint32_t qryblksz,
                         sdb2_param_binding_t *bindings, int n_bindings,
                         fdoca_result_t *param_desc) {
     buf_t *b = &conn->send_buf;
-    conn->corr_id++;
+    (void)drda_next_corr(conn);
     int r = dss_begin_rqsdss(b, conn->corr_id, /*chained=*/0, /*same_id=*/0);
     if (r) return r;
 
@@ -910,7 +970,7 @@ static int build_opnqry(drda_conn_t *conn, uint16_t section, uint32_t qryblksz,
 static int build_cntqry(drda_conn_t *conn, uint16_t section,
                         uint64_t qryinsid, uint32_t qryblksz) {
     buf_t *b = &conn->send_buf;
-    conn->corr_id++;
+    (void)drda_next_corr(conn);
     int r = dss_begin_rqsdss(b, conn->corr_id, /*chained=*/0, /*same_id=*/0);
     if (r) return r;
 
@@ -1216,7 +1276,7 @@ static int stmt_lob_append_extdta(sdb2_stmt_t *stmt, buf_t *b,
         return SDB2_ERR_PROTO;
     }
 
-    size_t store = value_len < SDB2_VALUE_STR_MAX ? value_len : SDB2_VALUE_STR_MAX;
+    size_t store = value_len;   /* kept whole: SQLGetData reports the real length, copies what fits */
     uint8_t *bufv = (uint8_t *)malloc(store + 1);
     if (!bufv) return SDB2_ERR_MEM;
 
@@ -1270,6 +1330,7 @@ static int stmt_lob_append_extdta(sdb2_stmt_t *stmt, buf_t *b,
 static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
                              int parse_cols) {
     buf_t *rb = &conn->recv_buf;
+    int errrm = 0;      /* an SQLERRRM was seen: this reply is an error even if the SQLCARD is missing */
     while (buf_remaining(rb) > 0) {
         dss_hdr_t dss;
         int r = dss_read_header(rb, &dss);
@@ -1353,8 +1414,9 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
                 if (r) return r;
                 if (stmt) {
                     stmt->diag_sqlcode = ca.sqlcode;
+                    memcpy(stmt->diag_sqlstate, ca.has_sqlca ? ca.sqlstate : "", sizeof stmt->diag_sqlstate);
                 }
-                conn->diag_sqlcode = ca.sqlcode;
+                drda_set_sqlcode(conn, &ca);
                 if (ca.has_sqlca && ca.sqlcode < 0) {
                     if (stmt) {
                         snprintf(stmt->diag_msg, sizeof(stmt->diag_msg),
@@ -1368,14 +1430,12 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
                 }
             } else if (hdr.cp == CP_SQLERRRM) {
                 /* SQLERRRM is a collection DDM containing sub-DDMs (SVRCOD,
-                 * RDBNAM, SRVDGN, etc.) — NOT a raw SQLCAGRP.  Skip the
-                 * entire payload and signal a protocol-level SQL error. */
-                snprintf(conn->diag_msg, sizeof(conn->diag_msg),
-                         "SQLERRRM (cp=0x2213) from server");
-                if (stmt) snprintf(stmt->diag_msg, sizeof(stmt->diag_msg),
-                                   "SQLERRRM from server");
+                 * RDBNAM, SRVDGN, etc.) — NOT a raw SQLCAGRP.  Skip it and keep
+                 * reading: the SQLCARD with the SQLCODE follows. */
+                snprintf(conn->diag_msg, sizeof(conn->diag_msg), DRDA_SQLERRRM_MSG);
+                if (stmt) snprintf(stmt->diag_msg, sizeof(stmt->diag_msg), DRDA_SQLERRRM_MSG);
+                errrm = 1;
                 r = ddm_skip_payload(rb, &hdr); if (r) return r;
-                return SDB2_ERR_SQL;
             } else if (hdr.cp == CP_CMDCHKRM ||
                        hdr.cp == CP_SYNTAXRM || hdr.cp == CP_PRCCNVRM) {
                 /* Protocol error reply messages */
@@ -1391,7 +1451,7 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
         rb->pos = dss_end;  /* align in case of parse slack */
     }
 
-    return SDB2_OK;
+    return errrm ? SDB2_ERR_SQL : SDB2_OK;
 }
 
 /* ---- Row-advance helpers ---- */
@@ -1512,6 +1572,9 @@ void drda_release_section(sdb2_stmt_t *stmt) {
 int drda_prepare(sdb2_stmt_t *stmt, const char *sql) {
     drda_conn_t *conn = stmt->dbc->conn;
 
+    int len_rc = drda_check_sql_len(conn, sql);
+    if (len_rc) return len_rc;
+
     /* A statement handle that is re-prepared (SQLPrepare twice, or the
      * parameter-expansion re-prepare in SQLExecute) keeps its section and
      * simply overwrites it server-side — no leak, no pool churn.  Close any
@@ -1527,6 +1590,7 @@ int drda_prepare(sdb2_stmt_t *stmt, const char *sql) {
                      "connection; NULLID.SYSSH200 has %d sections)",
                      DRDA_PKG_MAX_SECTIONS - 1, DRDA_PKG_MAX_SECTIONS);
             conn->diag_sqlcode = SDB2_ERR_SECTION;
+            conn->diag_sqlstate[0] = '\0';
             return SDB2_ERR_SECTION;
         }
         stmt->section = section;
@@ -1549,6 +1613,8 @@ int drda_prepare(sdb2_stmt_t *stmt, const char *sql) {
      * These are stored in pending_col_names and applied to stmt->cols
      * in drda_open_query after QRYDSC is parsed. */
     stmt->pending_ncols = 0;
+    free(stmt->pending_col_names);
+    stmt->pending_col_names = NULL;
     {
         const char *ps = sql;
         while (*ps == ' ' || *ps == '\t' || *ps == '\n' || *ps == '\r') ps++;
@@ -1576,11 +1642,22 @@ int drda_prepare(sdb2_stmt_t *stmt, const char *sql) {
             }
             const char *sel_end = from_pos ? from_pos : ps + strlen(ps);
 
+            /* One zeroed name slot per top-level item: statements that are not a SELECT keep none. */
+            int n_items = 1;
+            depth = 0;
+            for (const char *p = ps; p < sel_end && n_items < FDOCA_MAX_COLS; p++) {
+                if (*p == '(') depth++;
+                else if (*p == ')') depth--;
+                else if (*p == ',' && depth == 0) n_items++;
+            }
+            stmt->pending_col_names = calloc((size_t)n_items, FDOCA_COLNAME_MAX);
+            if (!stmt->pending_col_names) return SDB2_OK;   /* names are optional: ODBC still works without them */
+
             /* Split by top-level commas and extract last identifier from each */
             int col_i = 0;
             const char *item = ps;
             depth = 0;
-            for (const char *p = ps; p <= sel_end && col_i < FDOCA_MAX_COLS; p++) {
+            for (const char *p = ps; p <= sel_end && col_i < n_items; p++) {
                 int at_end = (p == sel_end);
                 if (!at_end && *p == '(') { depth++; continue; }
                 if (!at_end && *p == ')') { depth--; continue; }
@@ -1739,6 +1816,10 @@ int drda_fetch(sdb2_stmt_t *stmt, const uint8_t **out_row, size_t *out_row_len) 
 
             /* One row-group null indicator byte follows the SQLCAGRP
              * indicator; per-column indicators only for nullable columns. */
+            /* A block can end right after the SQLCA indicator: the row-group indicator is then in the next
+             * block.  Without this check remaining - skip wraps to a huge number and the row is "served"
+             * from stale buffer bytes. */
+            if (remaining < skip + 1) goto need_more;
             skip += 1;
             const uint8_t *col_start = p + skip;
             size_t         col_avail = remaining - skip;
@@ -1856,7 +1937,7 @@ void drda_close_cursor(sdb2_stmt_t *stmt) {
              * package section, not query instance) and accepts the 0 back
              * here — the DB2 client driver does the same pass-through. */
             buf_t *b = &conn->send_buf;
-            conn->corr_id++;
+            (void)drda_next_corr(conn);
             int r = dss_begin_rqsdss(b, conn->corr_id, /*chained=*/0, /*same_id=*/0);
             if (r == SDB2_OK) {
                 ddm_begin_collection(b, CP_CLSQRY);
@@ -1905,7 +1986,7 @@ int drda_describe_params(sdb2_stmt_t *stmt) {
     buf_t *b = &conn->send_buf;
     int r;
 
-    conn->corr_id++;
+    (void)drda_next_corr(conn);
     r = dss_begin_rqsdss(b, conn->corr_id, /*chained=*/0, /*same_id=*/0);
     if (r) return r;
 
@@ -1940,7 +2021,7 @@ int drda_describe_params(sdb2_stmt_t *stmt) {
             } else if (hdr.cp == CP_SQLCARD) {
                 sdb2_sqlca_t ca;
                 r = sqlca_parse(rb, &ca); if (r) return r;
-                conn->diag_sqlcode = ca.sqlcode;
+                drda_set_sqlcode(conn, &ca);
                 if (ca.has_sqlca && ca.sqlcode < 0) {
                     snprintf(conn->diag_msg, sizeof conn->diag_msg,
                              "DSCSQLSTT: SQLCODE=%d", ca.sqlcode);
@@ -1992,7 +2073,7 @@ int drda_execute_prepared(sdb2_stmt_t *stmt, int32_t *row_count) {
 
     int has_params = (stmt->n_param_bindings > 0);
 
-    conn->corr_id++;
+    (void)drda_next_corr(conn);
     /* EXCSQLSTT RQSDSS: chained if we have a SQLDTA to follow */
     r = dss_begin_rqsdss(b, conn->corr_id,
                          /*chained=*/has_params ? 1 : 0,
@@ -2023,6 +2104,7 @@ int drda_execute_prepared(sdb2_stmt_t *stmt, int32_t *row_count) {
     r = drda_flush(conn); if (r) return r;
 
     /* Receive and parse reply — DB2 may chain RDBUPDRM before SQLCARD */
+    int errrm = 0;
     for (;;) {
         r = drda_recv_dss(conn); if (r) return r;
 
@@ -2039,16 +2121,20 @@ int drda_execute_prepared(sdb2_stmt_t *stmt, int32_t *row_count) {
             if (hdr.cp == CP_SQLCARD) {
                 sdb2_sqlca_t ca;
                 r = sqlca_parse(rb, &ca); if (r) return r;
-                conn->diag_sqlcode = ca.sqlcode;
+                drda_set_sqlcode(conn, &ca);
                 if (row_count) *row_count = ca.has_caxgrp ? ca.sqlerrd[2] : 0;
-                if (ca.has_sqlca && ca.sqlcode != 0) return SDB2_ERR_SQL;
+                if ((ca.has_sqlca && ca.sqlcode != 0) || errrm) {
+                    if (ca.has_sqlca && ca.sqlcode != 0) drda_set_sqlcard_error(conn, &ca);
+                    (void)drda_drain_chain(conn, chained);
+                    return SDB2_ERR_SQL;
+                }
                 return SDB2_OK;
             } else if (hdr.cp == CP_SQLERRRM) {
-                sdb2_sqlca_t ca;
-                r = sqlca_parse(rb, &ca); if (r) return r;
-                conn->diag_sqlcode = ca.sqlcode;
+                /* a collection, not an SQLCA: the SQLCODE is in the SQLCARD that follows */
+                snprintf(conn->diag_msg, sizeof(conn->diag_msg), DRDA_SQLERRRM_MSG);
                 if (row_count) *row_count = 0;
-                return SDB2_ERR_SQL;
+                errrm = 1;
+                r = ddm_skip_payload(rb, &hdr); if (r) return r;
             } else {
                 r = ddm_skip_payload(rb, &hdr); if (r) return r;
             }
@@ -2057,7 +2143,7 @@ int drda_execute_prepared(sdb2_stmt_t *stmt, int32_t *row_count) {
         if (!chained) break;
     }
 
-    return SDB2_ERR_PROTO;
+    return errrm ? SDB2_ERR_SQL : SDB2_ERR_PROTO;
 }
 
 /* ================================================================
@@ -2069,7 +2155,7 @@ static int send_uow_command(drda_conn_t *conn, uint16_t cmd_cp) {
     buf_t *b = &conn->send_buf;
     int r;
 
-    conn->corr_id++;
+    (void)drda_next_corr(conn);
     r = dss_begin_rqsdss(b, conn->corr_id, /*chained=*/0, /*same_id=*/0);
     if (r) return r;
     ddm_begin_collection(b, cmd_cp);
@@ -2104,7 +2190,7 @@ static int send_uow_command(drda_conn_t *conn, uint16_t cmd_cp) {
             } else if (hdr.cp == CP_SQLCARD) {
                 sdb2_sqlca_t ca;
                 r = sqlca_parse(rb, &ca); if (r) return r;
-                conn->diag_sqlcode = ca.sqlcode;
+                drda_set_sqlcode(conn, &ca);
                 if (ca.has_sqlca && ca.sqlcode < 0) return SDB2_ERR_SQL;
                 return SDB2_OK;
             } else {

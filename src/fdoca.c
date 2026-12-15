@@ -528,7 +528,9 @@ int sdb2_stmt_get_col(sdb2_stmt_t *stmt, int col_idx, sdb2_value_t *out) {
 
     if (target_col->sdb2_type != SDB2_C_BLOB &&
         target_col->sdb2_type != SDB2_C_CLOB) {
-        return fdoca_decode_col(target_col, p, avail, out);
+        int drc = fdoca_decode_col(target_col, p, avail, out);
+        if (drc == SDB2_OK) out->v.str.total = out->v.str.len;   /* only read for string types */
+        return drc;
     }
 
     out->type    = target_col->sdb2_type;
@@ -548,6 +550,7 @@ int sdb2_stmt_get_col(sdb2_stmt_t *stmt, int col_idx, sdb2_value_t *out) {
         /* Empty string: a length-0 LOB produces no EXTDTA and no entry. */
         out->v.str.data[0] = '\0';
         out->v.str.len = 0;
+        out->v.str.total = 0;
         return SDB2_OK;
     }
 
@@ -594,6 +597,7 @@ int sdb2_stmt_get_col(sdb2_stmt_t *stmt, int col_idx, sdb2_value_t *out) {
     if (n > SDB2_VALUE_STR_MAX) n = SDB2_VALUE_STR_MAX;
     memcpy(out->v.str.data, stmt->lob_data[lob_idx], n);
     out->v.str.len = (int)n;
+    out->v.str.total = (int)(stmt->lob_sizes[lob_idx] > 0x7FFFFFFF ? 0x7FFFFFFF : stmt->lob_sizes[lob_idx]);
     return SDB2_OK;
 }
 

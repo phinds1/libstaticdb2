@@ -1,0 +1,233 @@
+/* Phase 20 — server SQL error replies (SQLERRRM + SQLCARD)
+ *
+ * DB2 answers a failed statement with an SQLERRRM reply message (a collection holding SVRCOD and
+ * RDBNAM, not an SQLCA) chained to a second DSS holding the SQLCARD with the real SQLCODE.
+ *
+ * Before the fix:
+ *   - drda_prepare / parse_reply_chain gave up at the SQLERRRM and the application only ever saw
+ *     "SQLERRRM (cp=0x2213) from server": no SQLCODE, no SQLSTATE, no table name.
+ *   - drda_exec_immediate and drda_execute_prepared parsed the SQLERRRM collection as if it were an SQLCA
+ *     (garbage SQLCODE) and returned with the chained SQLCARD DSS still unread on the socket, so the
+ *     next statement on the connection read the old reply and failed too.
+ *
+ * Fixture tests (no DB2 needed: a scripted transport feeds canned replies):
+ *   T1. prepare:          error carries SQLCODE, SQLSTATE, and the whole reply is consumed
+ *   T2. exec_immediate:   same
+ *   T3. execute_prepared: same
+ *   T4. the statement after an error gets its own reply (connection not out of step)
+ *   T5. SQLERRRM with no SQLCARD still fails, with the generic message
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "buf.h"
+#include "ccsid.h"
+#include "ddm.h"
+#include "dss.h"
+#include "drda.h"
+#include "handles.h"
+#include "staticdb2/sdb2.h"
+#include "staticdb2/sql.h"
+#include "asserts.h"
+
+/* ---- scripted transport: what the "server" will send, and what is left unread ---- */
+
+static uint8_t script[4096];
+static size_t script_len, script_pos;
+
+static int mock_send(void *ctx, const uint8_t *data, size_t len) {
+    (void)ctx; (void)data; (void)len;
+    return SDB2_OK;
+}
+
+static int mock_recv(void *ctx, uint8_t *buf, size_t len, size_t *nread) {
+    (void)ctx;
+    size_t avail = script_len - script_pos;
+    if (avail == 0) return SDB2_ERR_NET;       /* the library asked for more than the server sent */
+    size_t n = len < avail ? len : avail;
+    memcpy(buf, script + script_pos, n);
+    script_pos += n;
+    *nread = n;
+    return SDB2_OK;
+}
+
+static size_t unread(void) { return script_len - script_pos; }
+
+static void script_reset(void) { script_len = 0; script_pos = 0; }
+
+static void put(const uint8_t *p, size_t n) { memcpy(script + script_len, p, n); script_len += n; }
+
+/* one reply DSS: header + payload */
+static void put_dss(int chained, uint16_t corr, const uint8_t *payload, size_t n) {
+    uint8_t h[6];
+    size_t total = n + 6;
+    h[0] = (uint8_t)(total >> 8); h[1] = (uint8_t)total; h[2] = DSS_MAGIC;
+    h[3] = (uint8_t)(DSS_FMT_RPYDSS | (chained ? DSS_CHAIN : 0));
+    h[4] = (uint8_t)(corr >> 8); h[5] = (uint8_t)corr;
+    put(h, 6);
+    put(payload, n);
+}
+
+/* SQLERRRM: [len][2213] SVRCOD[0006 1149 0008] */
+static void put_sqlerrrm(int chained, uint16_t corr) {
+    static const uint8_t p[] = {0x00, 0x0A, 0x22, 0x13, 0x00, 0x06, 0x11, 0x49, 0x00, 0x08};
+    put_dss(chained, corr, p, sizeof p);
+}
+
+/* SQLCARD with SQLCODE and SQLSTATE; NULL sqlstate = no SQLCA at all (NULLDATA) */
+static void put_sqlcard(uint16_t corr, int32_t code, const char *state) {
+    uint8_t p[32];
+    size_t n = 0;
+    if (state == NULL) {
+        p[n++] = 0x00; p[n++] = 0x05; p[n++] = 0x24; p[n++] = 0x08; p[n++] = 0xFF;
+    } else {
+        p[n++] = 0x00; p[n++] = 0x17; p[n++] = 0x24; p[n++] = 0x08;   /* 4 + 19 */
+        p[n++] = 0x00;                                                  /* SQLCA present */
+        p[n++] = (uint8_t)code; p[n++] = (uint8_t)(code >> 8);
+        p[n++] = (uint8_t)(code >> 16); p[n++] = (uint8_t)(code >> 24);  /* little endian */
+        memcpy(p + n, state, 5); n += 5;
+        memcpy(p + n, "SQLNO   ", 8); n += 8;                           /* SQLERRPROC */
+        p[n++] = 0xFF;                                                  /* no SQLCAXGRP */
+    }
+    put_dss(0, corr, p, n);
+}
+
+static drda_conn_t *make_conn(void) {
+    drda_conn_t *conn = (drda_conn_t *)calloc(1, sizeof(*conn));
+    if (!conn) return NULL;
+    conn->fd = -1;
+    buf_init(&conn->send_buf, 4096);
+    buf_init(&conn->recv_buf, 4096);
+    conn->io_ctx = NULL;
+    conn->io_send = mock_send;
+    conn->io_recv = mock_recv;
+    conn->autocommit = 0;
+    (void)ccsid_utf8_to_wire(CCSID_EBCDIC, (const uint8_t *)"TESTDB", 6, conn->rdbnam_ebcdic, 18);
+    return conn;
+}
+
+static void free_conn(drda_conn_t *conn) {
+    buf_free(&conn->send_buf);
+    buf_free(&conn->recv_buf);
+    free(conn);
+}
+
+struct fixture { drda_conn_t *conn; sdb2_env_t *env; sdb2_dbc_t *dbc; sdb2_stmt_t *stmt; };
+
+static void fixture_open(struct fixture *f) {
+    script_reset();
+    f->conn = make_conn();
+    f->env = sdb2_env_alloc();
+    f->dbc = sdb2_dbc_alloc(f->env);
+    f->dbc->conn = f->conn;
+    f->stmt = sdb2_stmt_alloc(f->dbc);
+}
+
+static void fixture_close(struct fixture *f) {
+    sdb2_stmt_free(f->stmt);
+    f->dbc->conn = NULL;
+    sdb2_dbc_free(f->dbc);
+    sdb2_env_free(f->env);
+    free_conn(f->conn);
+}
+
+static void check_sql_error(const char *what, const struct fixture *f, int32_t code, const char *state) {
+    char name[96];
+    snprintf(name, sizeof name, "%s: SQLCODE %d reaches the connection", what, (int)code);
+    assert_int_equals(name, f->conn->diag_sqlcode, code);
+    snprintf(name, sizeof name, "%s: message names the SQLSTATE", what);
+    assert(name, strstr(f->conn->diag_msg, state) != NULL);
+    snprintf(name, sizeof name, "%s: message names the SQLCODE", what);
+    char num[16];
+    snprintf(num, sizeof num, "%d", (int)code);
+    assert(name, strstr(f->conn->diag_msg, num) != NULL);
+}
+
+static void test_t1_prepare(void) {
+    printf("  T1: prepare reports SQLCODE and SQLSTATE\n");
+    struct fixture f;
+    fixture_open(&f);
+    put_sqlerrrm(1, 1);
+    put_sqlcard(1, -204, "42704");
+    assert_int_equals("prepare fails with an SQL error", drda_prepare(f.stmt, "SELECT 1 FROM NOSUCH"), SDB2_ERR_SQL);
+    check_sql_error("prepare", &f, -204, "42704");
+    assert_int_equals("prepare: whole reply consumed", (int)unread(), 0);
+    fixture_close(&f);
+}
+
+static void test_t2_exec_immediate(void) {
+    printf("  T2: exec_immediate reports SQLCODE and leaves nothing unread\n");
+    struct fixture f;
+    int32_t rows = 7;
+    fixture_open(&f);
+    put_sqlerrrm(1, 1);
+    put_sqlcard(1, -204, "42704");
+    assert_int_equals("exec_immediate fails with an SQL error", drda_exec_immediate(f.conn, "DELETE FROM NOSUCH", &rows), SDB2_ERR_SQL);
+    check_sql_error("exec_immediate", &f, -204, "42704");
+    assert_int_equals("exec_immediate: whole reply consumed", (int)unread(), 0);
+    fixture_close(&f);
+}
+
+static void test_t3_execute_prepared(void) {
+    printf("  T3: execute_prepared reports SQLCODE and leaves nothing unread\n");
+    struct fixture f;
+    int32_t rows = 7;
+    fixture_open(&f);
+    f.stmt->section = 2;
+    f.conn->section_in_use[2] = 1;
+    put_sqlerrrm(1, 1);
+    put_sqlcard(1, -803, "23505");
+    assert_int_equals("execute_prepared fails with an SQL error", drda_execute_prepared(f.stmt, &rows), SDB2_ERR_SQL);
+    check_sql_error("execute_prepared", &f, -803, "23505");
+    assert_int_equals("execute_prepared: whole reply consumed", (int)unread(), 0);
+    fixture_close(&f);
+}
+
+static void test_t4_next_statement_in_step(void) {
+    printf("  T4: the statement after an error gets its own reply\n");
+    struct fixture f;
+    int32_t rows = 0;
+    fixture_open(&f);
+    f.stmt->section = 2;
+    f.conn->section_in_use[2] = 1;
+    put_sqlerrrm(1, 1);
+    put_sqlcard(1, -803, "23505");
+    put_sqlcard(2, 0, NULL);                               /* the next statement succeeds */
+    assert_int_equals("first fails", drda_execute_prepared(f.stmt, &rows), SDB2_ERR_SQL);
+    assert_int_equals("second succeeds", drda_execute_prepared(f.stmt, &rows), SDB2_OK);
+    assert_int_equals("everything consumed", (int)unread(), 0);
+    fixture_close(&f);
+}
+
+static void test_t5_errrm_without_sqlcard(void) {
+    printf("  T5: SQLERRRM alone is still an error\n");
+    struct fixture f;
+    int32_t rows = 0;
+    fixture_open(&f);
+    f.stmt->section = 2;
+    f.conn->section_in_use[2] = 1;
+    put_sqlerrrm(0, 1);
+    assert_int_equals("execute_prepared", drda_execute_prepared(f.stmt, &rows), SDB2_ERR_SQL);
+    assert("generic message", strstr(f.conn->diag_msg, "SQLERRRM") != NULL);
+    fixture_close(&f);
+
+    fixture_open(&f);
+    put_sqlerrrm(0, 1);
+    assert_int_equals("prepare", drda_prepare(f.stmt, "SELECT 1 FROM SYSIBM.SYSDUMMY1"), SDB2_ERR_SQL);
+    assert("generic message", strstr(f.conn->diag_msg, "SQLERRRM") != NULL);
+    fixture_close(&f);
+}
+
+int main(void) {
+    printf("--- Server SQL error replies ---\n");
+    test_t1_prepare();
+    test_t2_exec_immediate();
+    test_t3_execute_prepared();
+    test_t4_next_statement_in_step();
+    test_t5_errrm_without_sqlcard();
+    print_results("p20_errors");
+    return 0;
+}

@@ -41,9 +41,19 @@ int net_connect(const char *host, int port) {
     return fd;
 }
 
+/*
+ * A write to a connection the server has closed must fail with an error, not raise SIGPIPE: the default
+ * action of SIGPIPE ends the whole application, and this library does not own the process's signals.
+ */
+#ifdef MSG_NOSIGNAL
+#define NET_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define NET_SEND_FLAGS 0
+#endif
+
 int net_send_all(int fd, const uint8_t *data, size_t len) {
     while (len > 0) {
-        ssize_t n = send(fd, data, len, 0);
+        ssize_t n = send(fd, data, len, NET_SEND_FLAGS);
         if (n <= 0) return SDB2_ERR_NET;
         data += (size_t)n;
         len  -= (size_t)n;
@@ -54,7 +64,9 @@ int net_send_all(int fd, const uint8_t *data, size_t len) {
 int net_recv_some(int fd, uint8_t *buf, size_t len, size_t *nread) {
     ssize_t n = recv(fd, buf, len, 0);
     if (n < 0)  return SDB2_ERR_NET;
-    if (n == 0) return SDB2_NEED_MORE;  /* clean EOF */
+    /* Clean EOF: the server closed the connection.  This is a blocking read, so there is nothing to wait for:
+     * SDB2_NEED_MORE ("try again when readable") would hide a closed connection as a short read. */
+    if (n == 0) return SDB2_ERR_NET;
     *nread = (size_t)n;
     return SDB2_OK;
 }
@@ -83,7 +95,7 @@ int net_blocking_recv(void *ctx, uint8_t *buf, size_t len, size_t *nread) {
 /* Non-blocking send — returns SDB2_NEED_WRITE on EAGAIN or partial write. */
 int net_nb_send(void *ctx, const uint8_t *data, size_t len) {
     int fd = (int)(intptr_t)ctx;
-    ssize_t n = send(fd, data, len, 0);
+    ssize_t n = send(fd, data, len, NET_SEND_FLAGS);
     if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return SDB2_NEED_WRITE;
         return SDB2_ERR_NET;

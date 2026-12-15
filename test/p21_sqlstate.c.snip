@@ -1,0 +1,132 @@
+/* Phase 21 — SQLSTATE reported by SQLGetDiagRec
+ *
+ * The SQLCARD that DB2 sends with every error carries the real SQLSTATE, so SQLGetDiagRec reports that.
+ * Only when the server gave none is the SQLSTATE derived from the SQLCODE with a table of the documented
+ * DB2 LUW pairs.  Anything not in the table is the generic 42000, never a wrong specific state.
+ *
+ *   T1. the server's SQLSTATE wins over the table
+ *   T2. a blank or malformed server SQLSTATE is ignored
+ *   T3. every table entry comes back, and the ones callers branch on are right:
+ *       23505 duplicate key, 23502 null, 23503/23504 foreign key, 42704 missing object,
+ *       57033 lock timeout, 40001 deadlock, 42501 no privilege, 08xxx connection errors
+ *   T4. unknown SQLCODEs: negative = 42000, positive = 01000, 100 = 02000
+ *   T5. the state is never stale: a later error without a server state does not reuse the old one
+ *   T6. dbc handle reports the same
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include "handles.h"
+#include "staticdb2/sdb2.h"
+#include "staticdb2/sql.h"
+#include "asserts.h"
+
+static const char *state_of(sdb2_stmt_t *s, int sqlcode, const char *server_state) {
+    static char out[8];
+    SQLCHAR st[8] = "?????";
+    SQLINTEGER native = 0;
+    SQLSMALLINT len = 0;
+    SQLCHAR msg[64];
+
+    s->diag_sqlcode = sqlcode;
+    snprintf(s->diag_msg, sizeof s->diag_msg, "SQLCARD: SQLCODE=%d", sqlcode);
+    snprintf(s->diag_sqlstate, sizeof s->diag_sqlstate, "%s", server_state ? server_state : "");
+    if (SQLGetDiagRec(SQL_HANDLE_STMT, s, 1, st, &native, msg, sizeof msg, &len) != SQL_SUCCESS) return "NODIAG";
+    snprintf(out, sizeof out, "%.5s", (char *)st);
+    return out;
+}
+
+static const struct { int code; const char *state; } table[] = {
+    {-104, "42601"}, {-105, "42604"}, {-203, "42702"}, {-204, "42704"}, {-205, "42703"}, {-206, "42703"},
+    {-207, "42707"}, {-208, "42707"}, {-214, "42822"}, {-301, "07006"}, {-302, "22001"}, {-303, "42806"},
+    {-304, "22003"}, {-305, "22002"}, {-401, "42818"}, {-402, "42819"}, {-404, "22001"}, {-405, "42820"},
+    {-406, "22003"}, {-407, "23502"}, {-408, "42821"}, {-413, "22003"}, {-420, "22018"}, {-433, "22001"},
+    {-440, "42884"}, {-444, "42724"}, {-458, "42883"}, {-501, "24501"}, {-502, "24502"}, {-503, "42912"},
+    {-504, "34000"}, {-508, "24504"}, {-510, "42828"}, {-530, "23503"}, {-531, "23504"}, {-532, "23504"},
+    {-545, "23513"}, {-551, "42501"}, {-552, "42502"}, {-553, "42503"}, {-574, "42894"}, {-601, "42710"},
+    {-603, "23515"}, {-612, "42711"}, {-613, "54008"}, {-670, "54010"}, {-680, "54011"}, {-723, "09000"},
+    {-802, "22003"}, {-803, "23505"}, {-804, "07002"}, {-805, "51002"}, {-811, "21000"}, {-818, "51003"},
+    {-840, "54004"}, {-900, "08003"}, {-901, "58004"}, {-902, "58005"}, {-904, "57011"}, {-905, "57014"},
+    {-906, "51021"}, {-911, "40001"}, {-913, "57033"}, {-950, "42705"}, {-952, "57014"}, {-964, "57011"},
+    {-968, "57011"}, {-1013, "42705"}, {-1035, "57019"}, {-1042, "58004"}, {-1060, "08004"}, {-1229, "40504"},
+    {-1336, "08001"}, {-1639, "08004"}, {-30080, "08001"}, {-30081, "08001"}, {-30082, "08001"},
+    {100, "02000"}, {445, "01004"}, {466, "0100C"}, {802, "01519"}, {12, "01545"},
+};
+
+static void test_t1_server_state_wins(void) {
+    printf("  T1: the server's SQLSTATE wins over the table\n");
+    sdb2_stmt_t *s = sdb2_stmt_alloc(NULL);
+    assert_string_equals("server state", state_of(s, -803, "23505"), "23505");
+    assert_string_equals("server state differs from table", state_of(s, -803, "23001"), "23001");
+    assert_string_equals("server state for a code not in the table", state_of(s, -20123, "428A1"), "428A1");
+    sdb2_stmt_free(s);
+}
+
+static void test_t2_bad_server_state(void) {
+    printf("  T2: blank or malformed server SQLSTATE is ignored\n");
+    sdb2_stmt_t *s = sdb2_stmt_alloc(NULL);
+    assert_string_equals("empty", state_of(s, -803, ""), "23505");
+    assert_string_equals("blanks", state_of(s, -803, "     "), "23505");
+    assert_string_equals("lower case junk", state_of(s, -803, "ab-12"), "23505");
+    sdb2_stmt_free(s);
+}
+
+static void test_t3_table(void) {
+    printf("  T3: fallback table\n");
+    sdb2_stmt_t *s = sdb2_stmt_alloc(NULL);
+    char name[64];
+    for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
+        snprintf(name, sizeof name, "SQLCODE %d", table[i].code);
+        assert_string_equals(name, state_of(s, table[i].code, NULL), table[i].state);
+    }
+    sdb2_stmt_free(s);
+}
+
+static void test_t4_unknown(void) {
+    printf("  T4: unknown SQLCODEs\n");
+    sdb2_stmt_t *s = sdb2_stmt_alloc(NULL);
+    assert_string_equals("unknown negative", state_of(s, -99999, NULL), "42000");
+    assert_string_equals("unknown warning", state_of(s, 4321, NULL), "01000");
+    assert_string_equals("not found", state_of(s, 100, NULL), "02000");
+    sdb2_stmt_free(s);
+}
+
+static void test_t5_not_stale(void) {
+    printf("  T5: no stale state\n");
+    sdb2_stmt_t *s = sdb2_stmt_alloc(NULL);
+    assert_string_equals("first error has a server state", state_of(s, -803, "23505"), "23505");
+    assert_string_equals("next error has none: table value, not the old state", state_of(s, -204, NULL), "42704");
+    sdb2_stmt_free(s);
+}
+
+static void test_t6_dbc(void) {
+    printf("  T6: dbc handle\n");
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    SQLCHAR st[8] = "?????", msg[64];
+    SQLINTEGER native = 0;
+    SQLSMALLINT len = 0;
+    dbc->diag_sqlcode = -913;
+    snprintf(dbc->diag_msg, sizeof dbc->diag_msg, "lock timeout");
+    snprintf(dbc->diag_sqlstate, sizeof dbc->diag_sqlstate, "%s", "57033");
+    assert_int_equals("diag found", SQLGetDiagRec(SQL_HANDLE_DBC, dbc, 1, st, &native, msg, sizeof msg, &len), SQL_SUCCESS);
+    assert_string_equals("state", (char *)st, "57033");
+    assert_int_equals("native", (int)native, -913);
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+}
+
+int main(void) {
+    printf("--- SQLSTATE mapping ---\n");
+    test_t1_server_state_wins();
+    test_t2_bad_server_state();
+    test_t3_table();
+    test_t4_unknown();
+    test_t5_not_stale();
+    test_t6_dbc();
+    print_results("p21_sqlstate");
+    return 0;
+}

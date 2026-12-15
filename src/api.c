@@ -51,24 +51,67 @@ static const char *sdb2err_to_sqlstate(int rc) {
     }
 }
 
-/* Derive SQLSTATE from a DB2 SQLCODE (best-effort subset). */
+/*
+ * SQLSTATE for a DB2 LUW SQLCODE, used only when the server did not send one (it normally does, in the
+ * SQLCARD).  Only pairs from the DB2 message reference are listed: a SQLCODE that is not here gets the
+ * generic state below rather than a guess.  Sorted by SQLCODE for bsearch.
+ */
+struct sqlcode_state { int code; char state[6]; };
+
+static const struct sqlcode_state sqlcode_states[] = {
+    {-30082, "08001"}, {-30081, "08001"}, {-30080, "08001"},                       /* communication / security */
+    {-1639, "08004"}, {-1336, "08001"}, {-1229, "40504"}, {-1060, "08004"},
+    {-1042, "58004"}, {-1035, "57019"}, {-1013, "42705"},
+    {-968, "57011"}, {-964, "57011"}, {-952, "57014"}, {-950, "42705"},            /* resources, locks */
+    {-913, "57033"}, {-911, "40001"}, {-906, "51021"}, {-905, "57014"}, {-904, "57011"},
+    {-902, "58005"}, {-901, "58004"}, {-900, "08003"},
+    {-840, "54004"}, {-818, "51003"}, {-811, "21000"}, {-805, "51002"}, {-804, "07002"},
+    {-803, "23505"}, {-802, "22003"},                                              /* data exceptions, unique */
+    {-723, "09000"}, {-680, "54011"}, {-670, "54010"}, {-613, "54008"}, {-612, "42711"},
+    {-603, "23515"}, {-601, "42710"}, {-574, "42894"},
+    {-553, "42503"}, {-552, "42502"}, {-551, "42501"},                             /* privileges */
+    {-545, "23513"}, {-532, "23504"}, {-531, "23504"}, {-530, "23503"},            /* constraints */
+    {-510, "42828"}, {-508, "24504"}, {-504, "34000"}, {-503, "42912"}, {-502, "24502"}, {-501, "24501"},
+    {-458, "42883"}, {-444, "42724"}, {-440, "42884"}, {-433, "22001"}, {-420, "22018"},
+    {-413, "22003"}, {-408, "42821"}, {-407, "23502"}, {-406, "22003"}, {-405, "42820"},
+    {-404, "22001"}, {-402, "42819"}, {-401, "42818"},
+    {-305, "22002"}, {-304, "22003"}, {-303, "42806"}, {-302, "22001"}, {-301, "07006"},
+    {-214, "42822"}, {-208, "42707"}, {-207, "42707"}, {-206, "42703"}, {-205, "42703"},
+    {-204, "42704"}, {-203, "42702"}, {-105, "42604"}, {-104, "42601"},            /* syntax, names */
+    {12, "01545"}, {100, "02000"}, {445, "01004"}, {466, "0100C"}, {802, "01519"}, /* warnings, no data */
+};
+
+static int sqlcode_state_cmp(const void *key, const void *elem) {
+    int k = *(const int *)key;
+    int c = ((const struct sqlcode_state *)elem)->code;
+    return (k > c) - (k < c);
+}
+
+static int sqlcode_state_sorted(void) {
+    for (size_t i = 1; i < sizeof sqlcode_states / sizeof sqlcode_states[0]; i++)
+        if (sqlcode_states[i - 1].code > sqlcode_states[i].code) return 0;
+    return 1;
+}
+
 static const char *sqlcode_to_sqlstate(int sqlcode) {
-    if (sqlcode == 0)    return "00000";
-    if (sqlcode == 100)  return "02000";
-    switch (sqlcode) {
-    case -104: return "42601";  /* syntax error */
-    case -204: return "42704";  /* undefined object */
-    case -206: return "42703";  /* undefined column */
-    case -302: return "22001";  /* string data right-truncated */
-    case -401: return "42818";  /* incompatible types */
-    case -407: return "23000";  /* null violation */
-    case -530: return "23503";  /* foreign key violation */
-    case -803: return "23505";  /* unique constraint violation */
-    case -900: return "08003";  /* connection does not exist */
-    default:
-        if (sqlcode > 0) return "01000";  /* warning */
-        return "42000";                   /* general SQL error */
+    static int sorted = -1;
+    if (sqlcode == 0) return "00000";
+    if (sorted < 0) sorted = sqlcode_state_sorted();    /* a mis-ordered table must not silently mis-map */
+    if (sorted) {
+        const struct sqlcode_state *e = bsearch(&sqlcode, sqlcode_states,
+                                                sizeof sqlcode_states / sizeof sqlcode_states[0],
+                                                sizeof sqlcode_states[0], sqlcode_state_cmp);
+        if (e) return e->state;
     }
+    if (sqlcode > 0) return "01000";    /* warning */
+    return "42000";                     /* general SQL error */
+}
+
+/* A SQLSTATE from the server is five digits or upper-case letters; anything else is ignored. */
+static int sqlstate_valid(const char *s) {
+    for (int i = 0; i < 5; i++)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'A' && s[i] <= 'Z'))) return 0;
+    return s[5] == '\0';
 }
 
 /* Map sdb2_ctype_t to the nearest ODBC SQL_* type. */
@@ -113,15 +156,27 @@ static int sql_is_query(const char *sql, int len) {
 }
 
 /*
- * Copy a conn-level diagnostic to a stmt so SQLGetDiagRec(STMT,...) works
- * after a drda_exec_immediate failure.
+ * Copy a conn-level diagnostic to a stmt so SQLGetDiagRec(STMT,...) works after a failure of rc.
+ *
+ * A network or protocol failure is not an SQL error: report it as SQLSTATE 08S01 "communication link failure"
+ * so callers can tell a dead connection and reconnect.  The connection's own SQL diagnostic may be left over
+ * from an earlier statement, so it is not used for those.
  */
-static void sync_conn_diag_to_stmt(sdb2_stmt_t *stmt) {
+static void sync_conn_diag_to_stmt(sdb2_stmt_t *stmt, int rc) {
     if (!stmt || !stmt->dbc || !stmt->dbc->conn) return;
     const drda_conn_t *c = stmt->dbc->conn;
+    if (rc == SDB2_ERR_NET || rc == SDB2_ERR_PROTO || rc == SDB2_NEED_MORE) {
+        const char *detail = (rc == SDB2_ERR_PROTO && c->diag_msg[0]) ? c->diag_msg : "connection lost or unusable";
+        snprintf(stmt->diag_msg, STMT_DIAG_MSG_LEN, "communication link failure (%.200s, rc=%d)", detail, rc);
+        stmt->diag_sqlcode = 0;
+        memcpy(stmt->diag_sqlstate, "08S01", 6);
+        return;
+    }
     strncpy(stmt->diag_msg, c->diag_msg, STMT_DIAG_MSG_LEN - 1);
     stmt->diag_msg[STMT_DIAG_MSG_LEN - 1] = '\0';
     stmt->diag_sqlcode = c->diag_sqlcode;
+    memcpy(stmt->diag_sqlstate, c->diag_sqlstate, sizeof stmt->diag_sqlstate);
+    if (!stmt->diag_msg[0]) snprintf(stmt->diag_msg, STMT_DIAG_MSG_LEN, "statement failed (rc=%d)", rc);
 }
 
 /*
@@ -164,6 +219,7 @@ static SQLRETURN copy_value_to_c_buf(const sdb2_value_t *val,
     case SQL_C_CHAR: {
         const char *s;
         int slen;
+        int total = 0;
         switch (val->type) {
         case SDB2_C_BOOL:
             slen = snprintf(tmp, sizeof tmp, "%d", (int)val->v.b);
@@ -184,15 +240,18 @@ static SQLRETURN copy_value_to_c_buf(const sdb2_value_t *val,
             slen = snprintf(tmp, sizeof tmp, "%.15g", val->v.f64);
             s = tmp; break;
         default:
-            s = val->v.str.data; slen = val->v.str.len; break;
+            s = val->v.str.data; slen = val->v.str.len;
+            if (val->v.str.total > slen) total = val->v.str.total;   /* value was cut to fit sdb2_value_t */
+            break;
         }
+        if (total < slen) total = slen;
         if (buf && buf_len > 0) {
             SQLLEN copy = (slen < (int)(buf_len - 1)) ? slen : (int)(buf_len - 1);
             memcpy(buf, s, (size_t)copy);
             ((char *)buf)[copy] = '\0';
-            if (slen >= (int)buf_len) ret = SQL_SUCCESS_WITH_INFO;
+            if (total >= (int)buf_len) ret = SQL_SUCCESS_WITH_INFO;
         }
-        if (ind_ptr) *ind_ptr = (SQLLEN)slen;
+        if (ind_ptr) *ind_ptr = (SQLLEN)total;
         break;
     }
 
@@ -280,12 +339,13 @@ static SQLRETURN copy_value_to_c_buf(const sdb2_value_t *val,
     case SQL_C_BINARY: {
         const char *s = val->v.str.data;
         int slen      = val->v.str.len;
+        int total     = val->v.str.total > slen ? val->v.str.total : slen;
         if (buf && buf_len > 0) {
             SQLLEN copy = ((SQLLEN)slen < buf_len) ? (SQLLEN)slen : buf_len;
             memcpy(buf, s, (size_t)copy);
-            if ((SQLLEN)slen > buf_len) ret = SQL_SUCCESS_WITH_INFO;
+            if ((SQLLEN)total > buf_len) ret = SQL_SUCCESS_WITH_INFO;
         }
-        if (ind_ptr) *ind_ptr = (SQLLEN)slen;
+        if (ind_ptr) *ind_ptr = (SQLLEN)total;
         break;
     }
 
@@ -384,6 +444,7 @@ static SQLRETURN do_connect(sdb2_dbc_t *dbc,
     }
     dbc->diag_msg[0]  = '\0';
     dbc->diag_sqlcode = 0;
+    dbc->diag_sqlstate[0] = '\0';
 
     dbc->conn = drda_connect(host, port, db,
                              uid  ? uid  : "",
@@ -393,6 +454,8 @@ static SQLRETURN do_connect(sdb2_dbc_t *dbc,
         if (!dbc->diag_msg[0])
             snprintf(dbc->diag_msg, sizeof dbc->diag_msg,
                      "Connection to %s:%d failed", host, port);
+        /* ODBC: 08001 = client unable to establish connection.  Callers retry these. */
+        memcpy(dbc->diag_sqlstate, "08001", 6);
         return SQL_ERROR;
     }
     return SQL_SUCCESS;
@@ -674,16 +737,20 @@ static char *expand_sql_params(const char *sql,
                         const char *sv = (const char *)pb->value_ptr;
                         int slen = (ind == SQL_NTS || ind < 0)
                                    ? (int)strlen(sv) : (int)ind;
-                        /* Build 'value' with '' escaping */
-                        char *lp = lit;
-                        const char *end = lit + sizeof lit - 2;
+                        /* Build 'value' with '' escaping.  Long values go to the heap: the stack
+                         * literal used to cut anything over ~508 bytes without an error. */
+                        char *lp;
+                        if (slen < 0) slen = 0;
+                        if ((size_t)slen * 2 + 3 > sizeof lit) {
+                            lit_dyn = (char *)malloc((size_t)slen * 2 + 3);
+                            if (!lit_dyn) { free(out); return NULL; }
+                            litp = lit_dyn;
+                        }
+                        lp = litp;
                         *lp++ = '\'';
-                        for (int i = 0; i < slen && lp < end; i++) {
-                            if (sv[i] == '\'') {
-                                if (lp + 1 < end) { *lp++ = '\''; *lp++ = '\''; }
-                            } else {
-                                *lp++ = sv[i];
-                            }
+                        for (int i = 0; i < slen; i++) {
+                            if (sv[i] == '\'') *lp++ = '\'';
+                            *lp++ = sv[i];
                         }
                         *lp++ = '\'';
                         *lp   = '\0';
@@ -701,8 +768,8 @@ static char *expand_sql_params(const char *sql,
                             (const uint8_t *)pb->value_ptr;
                         size_t blen = (ind >= 0) ? (size_t)ind
                                                  : (size_t)pb->buf_len;
-                        if (blen * 2 + 4 > sizeof lit) {
-                            lit_dyn = (char *)malloc(blen * 2 + 4);
+                        if (blen * 2 + 5 > sizeof lit) {
+                            lit_dyn = (char *)malloc(blen * 2 + 5);
                             if (lit_dyn) {
                                 litp = lit_dyn;
                             } else {
@@ -797,6 +864,7 @@ SQLRETURN SQLExecDirect(SQLHSTMT StatementHandle,
     stmt_reset(stmt);
     stmt->diag_msg[0] = '\0';
     stmt->diag_sqlcode = 0;
+    stmt->diag_sqlstate[0] = '\0';
 
     if (sql_is_query(sql, sql_len)) {
         /* Query: prepare + open cursor */
@@ -810,14 +878,14 @@ SQLRETURN SQLExecDirect(SQLHSTMT StatementHandle,
         int rc = drda_prepare(stmt, sqls);
         free(sqls);
         if (rc != SDB2_OK) {
-            sync_conn_diag_to_stmt(stmt);
+            sync_conn_diag_to_stmt(stmt, rc);
             return SQL_ERROR;
         }
 
         rc = drda_open_query(stmt);
         if (rc == SDB2_ERR_NODATA) return SQL_NO_DATA;
         if (rc != SDB2_OK) {
-            sync_conn_diag_to_stmt(stmt);
+            sync_conn_diag_to_stmt(stmt, rc);
             return SQL_ERROR;
         }
         stmt->is_query = 1;
@@ -837,7 +905,7 @@ SQLRETURN SQLExecDirect(SQLHSTMT StatementHandle,
         stmt->row_count = nrows;
 
         if (rc != SDB2_OK) {
-            sync_conn_diag_to_stmt(stmt);
+            sync_conn_diag_to_stmt(stmt, rc);
             return SQL_ERROR;
         }
         return SQL_SUCCESS;
@@ -861,6 +929,7 @@ SQLRETURN SQLPrepare(SQLHSTMT StatementHandle,
     stmt_reset(stmt);
     stmt->diag_msg[0]  = '\0';
     stmt->diag_sqlcode = 0;
+    stmt->diag_sqlstate[0] = '\0';
 
     char *sqls = sdb2_strndup(sql, (size_t)sql_len);
     if (!sqls) {
@@ -871,7 +940,7 @@ SQLRETURN SQLPrepare(SQLHSTMT StatementHandle,
     int rc = drda_prepare(stmt, sqls);
     if (rc != SDB2_OK) {
         free(sqls);
-        sync_conn_diag_to_stmt(stmt);
+        sync_conn_diag_to_stmt(stmt, rc);
         return SQL_ERROR;
     }
 
@@ -905,6 +974,7 @@ SQLRETURN SQLExecute(SQLHSTMT StatementHandle) {
     stmt->row_count    = -1;
     stmt->diag_msg[0]  = '\0';
     stmt->diag_sqlcode = 0;
+    stmt->diag_sqlstate[0] = '\0';
 
     if (stmt->is_query) {
         if (stmt->n_param_bindings > 0) {
@@ -927,14 +997,14 @@ SQLRETURN SQLExecute(SQLHSTMT StatementHandle) {
             int rc = drda_prepare(stmt, expanded);
             free(expanded);
             if (rc != SDB2_OK) {
-                sync_conn_diag_to_stmt(stmt);
+                sync_conn_diag_to_stmt(stmt, rc);
                 return SQL_ERROR;
             }
         }
         int rc = drda_open_query(stmt);
         if (rc == SDB2_ERR_NODATA) return SQL_NO_DATA;
         if (rc != SDB2_OK) {
-            sync_conn_diag_to_stmt(stmt);
+            sync_conn_diag_to_stmt(stmt, rc);
             return SQL_ERROR;
         }
         return SQL_SUCCESS;
@@ -962,7 +1032,7 @@ SQLRETURN SQLExecute(SQLHSTMT StatementHandle) {
             free(expanded);
             stmt->row_count = nrows;
             if (rc != SDB2_OK) {
-                sync_conn_diag_to_stmt(stmt);
+                sync_conn_diag_to_stmt(stmt, rc);
                 return SQL_ERROR;
             }
         } else {
@@ -976,7 +1046,7 @@ SQLRETURN SQLExecute(SQLHSTMT StatementHandle) {
             int rc = drda_exec_immediate(stmt->dbc->conn, stmt->prepared_sql, &nrows);
             stmt->row_count = nrows;
             if (rc != SDB2_OK) {
-                sync_conn_diag_to_stmt(stmt);
+                sync_conn_diag_to_stmt(stmt, rc);
                 return SQL_ERROR;
             }
         }
@@ -1081,7 +1151,7 @@ SQLRETURN SQLFetch(SQLHSTMT StatementHandle) {
     int rc = drda_fetch(stmt, &row, &row_len);
     if (rc == SDB2_ERR_NODATA) return SQL_NO_DATA;
     if (rc != SDB2_OK) {
-        sync_conn_diag_to_stmt(stmt);
+        sync_conn_diag_to_stmt(stmt, rc);
         return SQL_ERROR;
     }
 
@@ -1292,6 +1362,7 @@ SQLRETURN SQLEndTran(SQLSMALLINT HandleType, SQLHANDLE Handle,
             sdb2_dbc_t *dbc = (sdb2_dbc_t *)Handle;
             strncpy(dbc->diag_msg, conn->diag_msg, sizeof dbc->diag_msg - 1);
             dbc->diag_sqlcode = conn->diag_sqlcode;
+            memcpy(dbc->diag_sqlstate, conn->diag_sqlstate, sizeof dbc->diag_sqlstate);
         }
         return SQL_ERROR;
     }
@@ -1307,13 +1378,15 @@ SQLRETURN SQLEndTran(SQLSMALLINT HandleType, SQLHANDLE Handle,
  * Returns 0 (has diag) or -1 (no diag / handle type unknown).
  */
 static int get_diag(SQLSMALLINT HandleType, SQLHANDLE Handle,
-                    const char **msg, int *sqlcode) {
+                    const char **msg, int *sqlcode, const char **server_state) {
+    *server_state = "";
     switch (HandleType) {
     case SQL_HANDLE_STMT: {
         sdb2_stmt_t *stmt = (sdb2_stmt_t *)Handle;
         if (!stmt) return -1;
         *msg     = stmt->diag_msg;
         *sqlcode = stmt->diag_sqlcode;
+        *server_state = stmt->diag_sqlstate;
         return (*stmt->diag_msg || stmt->diag_sqlcode) ? 0 : -1;
     }
     case SQL_HANDLE_DBC: {
@@ -1323,10 +1396,12 @@ static int get_diag(SQLSMALLINT HandleType, SQLHANDLE Handle,
         if (dbc->conn && (dbc->conn->diag_msg[0] || dbc->conn->diag_sqlcode)) {
             *msg     = dbc->conn->diag_msg;
             *sqlcode = dbc->conn->diag_sqlcode;
+            *server_state = dbc->conn->diag_sqlstate;
             return 0;
         }
         *msg     = dbc->diag_msg;
         *sqlcode = dbc->diag_sqlcode;
+        *server_state = dbc->diag_sqlstate;
         return (*dbc->diag_msg || dbc->diag_sqlcode) ? 0 : -1;
     }
     case SQL_HANDLE_ENV:
@@ -1346,14 +1421,14 @@ SQLRETURN SQLGetDiagRec(SQLSMALLINT HandleType, SQLHANDLE Handle,
     if (RecNumber <= 0) return SQL_ERROR;
     if (RecNumber > 1)  return SQL_NO_DATA;  /* at most one record */
 
-    const char *msg;
+    const char *msg, *server_state;
     int sqlcode;
-    if (get_diag(HandleType, Handle, &msg, &sqlcode) < 0)
+    if (get_diag(HandleType, Handle, &msg, &sqlcode, &server_state) < 0)
         return SQL_NO_DATA;
 
-    /* Derive SQLSTATE. */
-    const char *state = (sqlcode != 0)
-                        ? sqlcode_to_sqlstate(sqlcode)
+    /* The server's SQLSTATE if it sent one, else derived from the SQLCODE. */
+    const char *state = sqlstate_valid(server_state) ? server_state
+                        : (sqlcode != 0) ? sqlcode_to_sqlstate(sqlcode)
                         : sdb2err_to_sqlstate(SDB2_ERR_SQL);
     if (!msg || !*msg) {
         /* No message on record — treat as no data. */
@@ -1384,9 +1459,9 @@ SQLRETURN SQLGetDiagField(SQLSMALLINT HandleType, SQLHANDLE Handle,
                           SQLSMALLINT *StringLengthPtr) {
     if (!Handle) return SQL_INVALID_HANDLE;
 
-    const char *msg;
+    const char *msg, *server_state;
     int sqlcode;
-    int has_diag = (get_diag(HandleType, Handle, &msg, &sqlcode) == 0);
+    int has_diag = (get_diag(HandleType, Handle, &msg, &sqlcode, &server_state) == 0);
     (void)BufferLength;
 
     switch (DiagIdentifier) {
@@ -1401,8 +1476,8 @@ SQLRETURN SQLGetDiagField(SQLSMALLINT HandleType, SQLHANDLE Handle,
 
     case SQL_DIAG_SQLSTATE: {
         if (RecNumber != 1 || !has_diag) return SQL_NO_DATA;
-        const char *state = (sqlcode != 0)
-                            ? sqlcode_to_sqlstate(sqlcode)
+        const char *state = sqlstate_valid(server_state) ? server_state
+                            : (sqlcode != 0) ? sqlcode_to_sqlstate(sqlcode)
                             : "HY000";
         if (DiagInfoPtr && BufferLength >= 6)
             memcpy(DiagInfoPtr, state, 6);

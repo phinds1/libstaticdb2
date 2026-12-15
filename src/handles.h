@@ -51,6 +51,7 @@ struct sdb2_dbc {
     int            autocommit;   /* 0 = off, 1 = on (default) */
     char           diag_msg[512]; /* last connection-level error (e.g. from SQLConnect) */
     int            diag_sqlcode;
+    char           diag_sqlstate[6]; /* SQLSTATE the server sent with diag_sqlcode, "" = none */
 };
 
 struct sdb2_stmt {
@@ -85,6 +86,7 @@ struct sdb2_stmt {
     /* Diagnostics */
     char            diag_msg[STMT_DIAG_MSG_LEN];
     int             diag_sqlcode;
+    char            diag_sqlstate[6];   /* SQLSTATE the server sent with diag_sqlcode, "" = none */
 
     /* Column bindings (set by SQLBindCol; cleared by SQLFreeStmt(SQL_UNBIND)). */
     sdb2_col_binding_t *bindings;  /* array [0..n_bindings-1]; NULL until first bind */
@@ -107,7 +109,7 @@ struct sdb2_stmt {
 
     /* Pending column names from DSCSQLSTT (called during prepare, before OPNQRY).
      * Applied to cols[] after QRYDSC is parsed in drda_open_query. */
-    char    pending_col_names[FDOCA_MAX_COLS][FDOCA_COLNAME_MAX];
+    char  (*pending_col_names)[FDOCA_COLNAME_MAX];  /* pending_ncols entries, NULL when none; malloc'd */
     int     pending_ncols;
 };
 
