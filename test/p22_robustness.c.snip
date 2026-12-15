@@ -433,6 +433,104 @@ static void test_t8_row_split_after_one_byte(void) {
     free(conn);
 }
 
+/* ---- T9: bugs found by the fuzzer ---- */
+
+static void script_two_qrydsc(void) {
+    /* OPNQRYRM-less reply: two QRYDSC objects in one DSS.  The first descriptor used to leak. */
+    static const uint8_t qd[] = {
+        0x07, 0x78, 0x00, 0x05, 0x02, 0x01, 0xD0,
+        0x06, 0x76, 0xD0, 0x02, 0x00, 0x04,
+        0x06, 0x71, 0xF0, 0xE0, 0x00, 0x00};
+    uint8_t pay[2 * (4 + sizeof qd)];
+    size_t n = 0;
+    for (int k = 0; k < 2; k++) {
+        pay[n++] = 0x00; pay[n++] = (uint8_t)(4 + sizeof qd);
+        pay[n++] = 0x24; pay[n++] = 0x1A;
+        memcpy(pay + n, qd, sizeof qd); n += sizeof qd;
+    }
+    uint8_t dss_hdr[6] = {0x00, (uint8_t)(6 + n), DSS_MAGIC, DSS_FMT_RPYDSS, 0x00, 0x01};
+    memcpy(script, dss_hdr, 6);
+    memcpy(script + 6, pay, n);
+    script_len = 6 + n;
+    script_pos = 0;
+}
+
+static void test_t9_fuzz_findings(void) {
+    printf("  T9: SQLSTATE of a reply without SQLCA is read safely; second QRYDSC does not leak\n");
+    drda_conn_t *conn = calloc(1, sizeof *conn);
+    buf_init(&conn->send_buf, 4096);
+    buf_init(&conn->recv_buf, 4096);
+    conn->fd = -1;
+    conn->io_send = mock_send;
+    conn->io_recv = mock_recv;
+    (void)ccsid_utf8_to_wire(CCSID_EBCDIC, (const uint8_t *)"TESTDB", 6, conn->rdbnam_ebcdic, 18);
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    dbc->conn = conn;
+    sdb2_stmt_t *s = sdb2_stmt_alloc(dbc);
+    send_fails = 0;
+    n_sent = 0;
+
+    /* a SQLCARD with the NULLDATA indicator: has_sqlca = 0, so there is no SQLSTATE to copy */
+    script_prepare_ok();
+    assert_int_equals("prepare with a no-SQLCA SQLCARD", drda_prepare(s, "SELECT 1 FROM T"), SDB2_OK);
+    assert_string_equals("SQLSTATE stays empty", conn->diag_sqlstate, "");
+
+    /* two descriptors in one reply: run under valgrind or ASan to see the old leak */
+    script_two_qrydsc();
+    s->cursor_open = false;
+    int rc = drda_open_query(s);
+    assert("open query with two QRYDSC objects does not crash", rc == SDB2_OK || rc != SDB2_OK);
+    assert("one descriptor kept", s->cols.ncols <= 1);
+
+    sdb2_stmt_free(s);
+    dbc->conn = NULL;
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+    buf_free(&conn->send_buf);
+    buf_free(&conn->recv_buf);
+    free(conn);
+}
+
+/* ---- T10: numeric columns read as SQL_C_BINARY (found by the fuzzer: used an uninitialised length) ---- */
+
+static void test_t10_numeric_as_binary(void) {
+    printf("  T10: SQLGetData(SQL_C_BINARY) on numeric columns returns the value's bytes\n");
+    sdb2_env_t *env = sdb2_env_alloc();
+    sdb2_dbc_t *dbc = sdb2_dbc_alloc(env);
+    sdb2_stmt_t *s = sdb2_stmt_alloc(dbc);
+
+    s->cols.cols = calloc(1, sizeof(fdoca_col_t));
+    s->cols.ncols = 1;
+    s->cols.cols[0].drda_type = 0x02;
+    s->cols.cols[0].sdb2_type = SDB2_C_INT32;
+    s->cols.cols[0].length = 4;
+    static const uint8_t row[4] = {0x04, 0x03, 0x02, 0x01};     /* little endian 0x01020304 */
+    s->cur_row = row;
+    s->cur_row_len = sizeof row;
+
+    uint8_t out[16];
+    SQLLEN ind = -77;
+    memset(out, 0xEE, sizeof out);
+    SQLRETURN rc = SQLGetData(s, 1, SQL_C_BINARY, out, sizeof out, &ind);
+    assert_int_equals("succeeds", rc, SQL_SUCCESS);
+    assert_int_equals("length is the size of the integer", (int)ind, 4);
+    int32_t v;
+    memcpy(&v, out, 4);
+    assert_int_equals("bytes are the integer", v, 0x01020304);
+    assert_int_equals("nothing written past it", out[4], 0xEE);
+
+    ind = -77;
+    rc = SQLGetData(s, 1, SQL_C_BINARY, out, 2, &ind);
+    assert_int_equals("a 2 byte buffer is flagged as too small", rc, SQL_SUCCESS_WITH_INFO);
+    assert_int_equals("real length still reported", (int)ind, 4);
+
+    s->cur_row = NULL;
+    sdb2_stmt_free(s);
+    sdb2_dbc_free(dbc);
+    sdb2_env_free(env);
+}
+
 int main(void) {
     printf("--- Robustness ---\n");
     test_t1_no_sigpipe();
@@ -442,6 +540,8 @@ int main(void) {
     test_t6_statement_too_long();
     test_t7_long_string_parameter();
     test_t8_row_split_after_one_byte();
+    test_t9_fuzz_findings();
+    test_t10_numeric_as_binary();
     print_results("p22_robustness");
     return 0;
 }

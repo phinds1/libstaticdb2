@@ -703,7 +703,8 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt, int parse_col
 /* Record the SQLCODE of a parsed SQLCARD and the SQLSTATE the server sent with it (none when it is absent). */
 static void drda_set_sqlcode(drda_conn_t *conn, const sdb2_sqlca_t *ca) {
     conn->diag_sqlcode = ca->sqlcode;
-    memcpy(conn->diag_sqlstate, ca->has_sqlca ? ca->sqlstate : "", sizeof conn->diag_sqlstate);
+    memset(conn->diag_sqlstate, 0, sizeof conn->diag_sqlstate);
+    if (ca->has_sqlca) memcpy(conn->diag_sqlstate, ca->sqlstate, 5);
 }
 
 static void drda_set_sqlcard_error(drda_conn_t *conn, const sdb2_sqlca_t *ca) {
@@ -1356,6 +1357,7 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
                     return SDB2_ERR_PROTO;
                 }
             } else if (parse_cols == 1 && hdr.cp == CP_QRYDSC) {
+                fdoca_result_free(&stmt->cols);     /* a reply with two QRYDSC objects must not leak the first */
                 r = fdoca_parse_qrydsc(rb, hdr.len - 4, &stmt->cols);
                 if (r) return r;
                 /* Nullability comes from SQLDARD SQLTYPE bit 0 (applied below). */
@@ -1414,7 +1416,8 @@ static int parse_reply_chain(drda_conn_t *conn, sdb2_stmt_t *stmt,
                 if (r) return r;
                 if (stmt) {
                     stmt->diag_sqlcode = ca.sqlcode;
-                    memcpy(stmt->diag_sqlstate, ca.has_sqlca ? ca.sqlstate : "", sizeof stmt->diag_sqlstate);
+                    memset(stmt->diag_sqlstate, 0, sizeof stmt->diag_sqlstate);
+                    if (ca.has_sqlca) memcpy(stmt->diag_sqlstate, ca.sqlstate, 5);
                 }
                 drda_set_sqlcode(conn, &ca);
                 if (ca.has_sqlca && ca.sqlcode < 0) {

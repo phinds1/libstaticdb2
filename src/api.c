@@ -337,9 +337,22 @@ static SQLRETURN copy_value_to_c_buf(const sdb2_value_t *val,
     }
 
     case SQL_C_BINARY: {
-        const char *s = val->v.str.data;
-        int slen      = val->v.str.len;
-        int total     = val->v.str.total > slen ? val->v.str.total : slen;
+        const char *s;
+        int slen, total;
+        switch (val->type) {
+        /* Numbers are not stored in the string member of the union: give their own bytes. */
+        case SDB2_C_BOOL:    s = (const char *)&val->v.b;   slen = (int)sizeof val->v.b;   total = slen; break;
+        case SDB2_C_INT16:   s = (const char *)&val->v.i16; slen = (int)sizeof val->v.i16; total = slen; break;
+        case SDB2_C_INT32:   s = (const char *)&val->v.i32; slen = (int)sizeof val->v.i32; total = slen; break;
+        case SDB2_C_INT64:   s = (const char *)&val->v.i64; slen = (int)sizeof val->v.i64; total = slen; break;
+        case SDB2_C_FLOAT32: s = (const char *)&val->v.f32; slen = (int)sizeof val->v.f32; total = slen; break;
+        case SDB2_C_FLOAT64: s = (const char *)&val->v.f64; slen = (int)sizeof val->v.f64; total = slen; break;
+        default:
+            s     = val->v.str.data;
+            slen  = val->v.str.len;
+            total = val->v.str.total > slen ? val->v.str.total : slen;
+            break;
+        }
         if (buf && buf_len > 0) {
             SQLLEN copy = ((SQLLEN)slen < buf_len) ? (SQLLEN)slen : buf_len;
             memcpy(buf, s, (size_t)copy);
@@ -385,7 +398,7 @@ static void parse_server_name(const char *sn, int sn_len,
         if (p > 0) *port = p;
     }
 
-    snprintf(host, host_cap, "%s", buf);
+    snprintf(host, host_cap, "%.*s", (int)host_cap - 1, buf);   /* explicit cut: a host name over the buffer is refused later by the connect */
 }
 
 /* Parse "KEY=VAL;..." connection string from SQLDriverConnect. */
