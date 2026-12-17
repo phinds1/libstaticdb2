@@ -10,3 +10,7 @@ Description: Zero-dependency DB2 schema migration tool
  .
  Apply versioned SQL changesets to a DB2 database, track applied changes
  in a changelog table, and validate results — all from a single binary.
+ .
+ Also installs libstaticdb2.a and its headers (/usr/lib, /usr/include/staticdb2)
+ so other projects can link the DB2 client statically:
+ musl-gcc -static prog.c /usr/lib/libstaticdb2.a -lm

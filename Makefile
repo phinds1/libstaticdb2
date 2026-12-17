@@ -14,7 +14,7 @@ LIB_OBJ = $(patsubst src/%.c,$(TARGET)/obj/%.o,$(LIB_SRC))
 # past the end of a smaller sdb2_dbc_t (heap corruption in consumers).
 -include $(LIB_OBJ:.o=.d)
 
-.PHONY: all lib test lint clean check db2delta db2delta-test db2delta-lint install deb rpm
+.PHONY: all lib test lint clean check check-db2 db2delta db2delta-test db2delta-lint install deb rpm
 
 all: lib db2delta
 
@@ -60,9 +60,12 @@ test: lib
 # p16 (integration) skipped in unit test run — needs DB2_TEST_HOST
 # Run via: local-integration/tests/run-integration.sh
 
-# Run unit tests + integration tests (requires a live DB2 instance).
-# Set DB2_TEST_HOST or configure local-integration/local.env beforehand.
-check: test integration
+# check: what runs in the cloud build.  Needs no DB2 and no TESTDB: the unit tests (mock transports) only.
+check: test
+
+# check-db2: the unit tests plus the integration tests against a live DB2 (default 127.0.0.1:50001/TESTDB, see
+# local-integration/ and local.env, or set DB2_TEST_HOST ...).
+check-db2: test integration
 
 # Static analysis
 lint:

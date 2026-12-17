@@ -78,6 +78,7 @@ rpm: all
 	  --define "pkg_release $(RPM_RELEASE)" \
 	  --define "srcdir $(CURDIR)/$(TARGET)" \
 	  --define "projdir $(CURDIR)" \
+	  --define "libroot $(CURDIR)/.." \
 	  -bb packaging/db2delta.spec
 	@echo "RPM: $$(find $(RPM_TOPDIR)/RPMS -name '*.rpm')"
 
@@ -85,11 +86,14 @@ deb: all
 	$(eval STAGE := $(TARGET)/db2delta_$(FULL_VERSION)_$(DEB_ARCH))
 	@rm -rf $(STAGE)
 	@mkdir -p $(STAGE)/usr/bin $(STAGE)/etc/bash_completion.d \
-	          $(STAGE)/usr/share/man/man1 $(STAGE)/DEBIAN
+	          $(STAGE)/usr/share/man/man1 $(STAGE)/DEBIAN \
+	          $(STAGE)/usr/lib $(STAGE)/usr/include/staticdb2
 	install -m 0755 $(TARGET)/db2delta       $(STAGE)/usr/bin/db2delta
 	install -m 0644 completions/db2delta.bash \
 	                $(STAGE)/etc/bash_completion.d/db2delta
 	install -m 0644 $(TARGET)/db2delta.1.gz  $(STAGE)/usr/share/man/man1/db2delta.1.gz
+	install -m 0644 ../target/libstaticdb2.a $(STAGE)/usr/lib/libstaticdb2.a
+	install -m 0644 ../include/staticdb2/sdb2.h ../include/staticdb2/sql.h $(STAGE)/usr/include/staticdb2/
 	sed 's/@VERSION@/$(FULL_VERSION)/g; s/@ARCH@/$(DEB_ARCH)/g' \
 	  packaging/deb/DEBIAN/control.in > $(STAGE)/DEBIAN/control
 	dpkg-deb --build $(STAGE) $(TARGET)/db2delta_$(FULL_VERSION)_$(DEB_ARCH).deb
